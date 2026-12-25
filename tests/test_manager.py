@@ -1,4 +1,5 @@
 import contextlib
+import base64
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -63,7 +64,10 @@ class ManagerTests(unittest.TestCase):
         if cmd[0]=="launchctl":
             op=cmd[1]
             if op=="print": return res(0,"state = running\npid = 1\n") if self.active else res(1)
+            if op=="print-disabled": return res(0,'{\n  "'+m.LABEL+'" => '+('disabled' if self.disabled else 'enabled')+'\n}')
             if op=="bootstrap":
+                if self.disabled: return res(1,stderr="disabled override")
+                if not Path(cmd[3]).is_file(): return res(1,stderr="missing plist")
                 self.active=True; return res()
             if op=="bootout":
                 self.active=False; return res()
@@ -78,7 +82,7 @@ class ManagerTests(unittest.TestCase):
         if cmd[1:]==("--version",): return res(0,"build: test")
         if cmd[1:]==("--help",): return res(0,"--sleep-idle-seconds SECONDS")
         if cmd[1:]==("--list-devices",): return res(0,"Metal")
-        if cmd[0]=="sysctl": return res(0,"8589934592")
+        if cmd[0]=="sysctl": return res(0,"MacBookAir10,1" if cmd[-1]=="hw.model" else "8589934592")
         raise AssertionError(cmd)
 
     def fake_download(self,identifier):
@@ -94,6 +98,7 @@ class ManagerTests(unittest.TestCase):
     def fake_api(self,cfg,path,data=None,timeout=10):
         if path=="/health": return {"status":"ok" if self.active else "loading"}
         if path=="/props": return {"sleeping":False}
+        if path=="/v1/models": return {"data":[{"id":cfg["alias"]}]}
         if path.startswith("/slots"): return [{"is_processing":self.busy}]
         if path=="/tokenize": return {"tokens":list(range(5000))}
         if path=="/completion":
@@ -158,7 +163,8 @@ class ManagerTests(unittest.TestCase):
         self.install()
         self.cli("--stop")
         self.assertFalse(self.active)
-        self.assertTrue(self.disabled)
+        self.assertFalse(self.disabled)
+        self.assertTrue(m.PLIST.exists())
         self.cli("--set-context","8192")
         self.assertFalse(self.active)
         self.assertEqual(m.settings()["context"],8192)
@@ -185,7 +191,7 @@ class ManagerTests(unittest.TestCase):
     def test_benchmark_history_and_compare(self):
         self.install()
         self.cli("--test","--prompt","1024","--generate","64","--json")
-        result=json.loads(self.cli("--test","--prompt","1024","--generate","64","--compare","--json"))
+        result=json.loads(self.cli("--test","--prompt","1024","--generate","64","--json"))
         self.assertEqual(result["timings"]["prompt_n"],1024)
         self.assertEqual(result["comparison"]["prompt_per_second_percent"],0)
         self.assertEqual(len(m.HISTORY.read_text().splitlines()),2)
@@ -310,6 +316,230 @@ class ManagerTests(unittest.TestCase):
         self.assertTrue(out["owned_agent"])
         self.assertEqual(out["hardware_memory_bytes"],8589934592)
         self.assertIn("Metal",out["metal_devices"])
+
+    def test_runtime_and_login_are_independent_all_states(self):
+        self.install()
+        self.assertTrue(self.active)
+        self.cli("--disable")
+        self.assertTrue(self.active); self.assertFalse(m.PLIST.exists())
+        self.assertTrue(m.agent_path().exists())
+        self.assertFalse(json.loads(self.cli("--status","--json"))["login_startup"])
+        self.cli("--stop")
+        self.assertFalse(self.active); self.assertFalse(m.PLIST.exists())
+        self.cli("--enable")
+        self.assertFalse(self.active); self.assertTrue(m.PLIST.exists())
+        self.cli("--start")
+        self.assertTrue(self.active); self.assertTrue(m.PLIST.exists())
+        self.cli("--disable")
+        self.cli("--restart")
+        self.assertTrue(self.active); self.assertFalse(m.PLIST.exists())
+        self.cli("--stop")
+        self.cli("--start")
+        self.assertTrue(self.active); self.assertFalse(m.PLIST.exists())
+        self.assertTrue(all(c[1]!="disable" for c in self.calls if c[0]=="launchctl"))
+
+    def test_legacy_disabled_override_upgrade(self):
+        self.install()
+        m.agent_path().unlink()
+        self.active=False; self.disabled=True
+        self.cli("--install")
+        self.assertFalse(m.agent_path().exists()) # installer refreshes script only
+        self.assertFalse(json.loads(self.cli("--status","--json"))["login_startup"])
+        self.cli("--start")
+        self.assertTrue(self.active)
+        self.assertFalse(self.disabled)
+        self.assertTrue(m.agent_path().exists())
+        self.assertFalse(m.PLIST.exists())
+        self.cli("--stop")
+        self.cli("--enable")
+        self.assertTrue(m.PLIST.exists()); self.assertFalse(self.active)
+
+    def test_configuration_and_update_preserve_disabled_login(self):
+        self.install()
+        self.cli("--disable")
+        second=m.PRESETS["Qwen3.5 2B"]
+        self.cli("--set-model",second); self.assertTrue(self.active)
+        self.assertFalse(m.PLIST.exists())
+        self.fail_reload=True
+        self.cli("--set-context","8192",error="prior configuration restored")
+        self.assertFalse(m.PLIST.exists()); self.assertTrue(self.active)
+        self.cli("--update")
+        self.assertTrue(self.active); self.assertFalse(m.PLIST.exists())
+        self.fail_brew=True
+        self.cli("--update",error="previous service configuration restored")
+        self.assertTrue(self.active); self.assertFalse(m.PLIST.exists())
+
+    def test_external_login_registration_not_overwritten(self):
+        self.install()
+        external=plistlib.dumps({"Label":m.LABEL,"ProgramArguments":["/bin/other"]})
+        m.PLIST.write_bytes(external)
+        self.cli("--disable",error="differ")
+        self.assertEqual(m.PLIST.read_bytes(),external)
+        self.assertTrue(self.active)
+
+    def test_reset_params_keeps_model_alias_port_and_stop_disable(self):
+        self.install()
+        self.cli("--set-model",m.PRESETS["Qwen3.5 2B"])
+        cfg=m.settings(); cfg["alias"]="personal-model"; m.apply_config(cfg)
+        self.cli("--set-params","context=8192","threads=6","port=8088","idle_seconds=-1")
+        self.cli("--disable"); self.cli("--stop")
+        params=json.loads(self.cli("--get-params","--json"))
+        self.assertEqual(params["threads"],6); self.assertNotIn("model",params)
+        self.cli("--reset-params")
+        reset=m.settings()
+        self.assertEqual(reset["model"],cfg["model"])
+        self.assertEqual(reset["alias"],"personal-model")
+        self.assertEqual(reset["port"],8088)
+        self.assertEqual(reset["context"],m.DEFAULT["context"])
+        self.assertEqual(reset["threads"],m.DEFAULT["threads"])
+        self.assertFalse(self.active); self.assertFalse(m.PLIST.exists())
+
+    def test_mismatched_benchmark_no_comparison_and_bad_hash_refused(self):
+        self.install()
+        first=json.loads(self.cli("--test","--json"))
+        self.assertIsNone(first["comparison"])
+        self.assertEqual(first["backend"],"metal")
+        self.cli("--set-params","gpu_layers=0")
+        second=json.loads(self.cli("--test","--json"))
+        self.assertEqual(second["backend"],"cpu"); self.assertIsNone(second["comparison"])
+        file=m.model_path(m.settings()["model"])
+        data=file.read_bytes(); file.write_bytes(data[:-1]+b"X")
+        self.cli("--test",error="SHA-256")
+        self.assertEqual(len(m.HISTORY.read_text().splitlines()),2)
+
+    def test_mismatched_api_alias_refuses_benchmark(self):
+        self.install()
+        def api(cfg,path,data=None,timeout=10):
+            return {"data":[{"id":"different"}]} if path=="/v1/models" else self.fake_api(cfg,path,data,timeout)
+        with patch.object(m,"api",api): self.cli("--test",error="model alias differs")
+        self.assertFalse(m.HISTORY.exists())
+
+    def test_reported_props_path_mismatch_before_and_after(self):
+        self.install()
+        real_api=self.fake_api
+        weight=m.model_path(m.settings()["model"])
+        calls=[0]
+        def api(cfg,path,data=None,timeout=10):
+            if path=="/props":
+                calls[0]+=1
+                return {"sleeping":False,"model_path":str(weight if calls[0]<4 else weight.with_name("other.gguf"))}
+            return real_api(cfg,path,data,timeout)
+        with patch.object(m,"api",api):
+            self.cli("--test",error="model path differs")
+        self.assertFalse(m.HISTORY.exists())
+        def bad_api(cfg,path,data=None,timeout=10):
+            if path=="/props": return {"sleeping":False,"model_path":"/other/model.gguf"}
+            return real_api(cfg,path,data,timeout)
+        with patch.object(m,"api",bad_api):
+            self.cli("--test",error="model path differs")
+        self.assertFalse(m.HISTORY.exists())
+
+    def test_weights_or_alias_changed_during_benchmark(self):
+        self.install()
+        weight=m.model_path(m.settings()["model"])
+        real_api=self.fake_api
+        def api(cfg,path,data=None,timeout=10):
+            result=real_api(cfg,path,data,timeout)
+            if path=="/completion" and data["n_predict"]==64:
+                weight.write_bytes(weight.read_bytes()[:-1]+b"X")
+            return result
+        with patch.object(m,"api",api):
+            self.cli("--test",error="changed during benchmark")
+        self.assertFalse(m.HISTORY.exists())
+        self.fake_download(m.settings()["model"])
+        after=[False]
+        def changed_alias(cfg,path,data=None,timeout=10):
+            if path=="/v1/models" and after[0]: return {"data":[{"id":"different"}]}
+            result=real_api(cfg,path,data,timeout)
+            if path=="/completion" and data["n_predict"]==64: after[0]=True
+            return result
+        with patch.object(m,"api",changed_alias):
+            self.cli("--test",error="model alias differs")
+        self.assertFalse(m.HISTORY.exists())
+
+    def test_history_size_bound(self):
+        self.install()
+        m.HISTORY.write_bytes(b"x"*(10*1024**2+1))
+        self.cli("--test",error="too large")
+        self.assertEqual(m.HISTORY.stat().st_size,10*1024**2+1)
+
+    def test_legacy_active_disabled_override_migration_failure(self):
+        m.PLIST.parent.mkdir(parents=True)
+        old=plistlib.dumps({"Label":m.LABEL,"ProgramArguments":[str(self.binary),"-hf",m.DEFAULT["model"],"--port","8080"]})
+        m.PLIST.write_bytes(old); self.active=True; self.disabled=True
+        self.fail_reload=True
+        self.cli("--migrate",error="original restored")
+        self.assertTrue(self.active); self.assertTrue(self.disabled)
+        self.assertEqual(m.PLIST.read_bytes(),old)
+        self.assertFalse(m.agent_path().exists())
+        self.assertFalse(m.CONFIG.exists())
+
+    def test_symlink_launchagents_parent_refused(self):
+        external=self.root/"external"
+        external.mkdir()
+        m.PLIST.parent.parent.mkdir(parents=True)
+        m.PLIST.parent.symlink_to(external,target_is_directory=True)
+        self.cli("--install",m.DEFAULT["model"],error="symbolic-link")
+        self.assertEqual(list(external.iterdir()),[])
+        self.assertFalse(m.CONFIG.exists())
+
+    def test_history_bad_or_unverified_prior_ignored(self):
+        self.install()
+        first=json.loads(self.cli("--test","--json"))
+        # v0.1.0 records lacked backend and verified model hashing at benchmark time.
+        first.pop("benchmark_schema")
+        first["timings"]["prompt_per_second"]=0
+        m.HISTORY.write_text("not JSON\n"+json.dumps(first)+"\n")
+        second=json.loads(self.cli("--test","--json"))
+        self.assertIsNone(second["comparison"])
+        third=json.loads(self.cli("--test","--compare","--json"))
+        self.assertEqual(third["comparison"]["predicted_per_second_percent"],0)
+
+    def test_self_update_atomically_replaces_only_installed_manager(self):
+        self.install()
+        current=m.DEST.read_bytes()
+        raw=current.replace(b'VERSION = "0.2.0"',b'VERSION = "0.2.1"')
+        # Even malicious top-level code must never run as part of syntax check.
+        raw+=b'\nraise RuntimeError("do not execute during update")\n'
+        digest=hashlib.sha1(f"blob {len(raw)}\0".encode()+raw).hexdigest()
+        calls=[]
+        def fetch(endpoint):
+            calls.append(endpoint)
+            if endpoint=="commits/main": return {"sha":"a"*40}
+            return {"type":"file","path":"llama-service","encoding":"base64",
+                    "size":len(raw),"sha":digest,"content":base64.b64encode(raw).decode()}
+        cfg=m.CONFIG.read_bytes(); plist=m.old_plist(); self.calls.clear()
+        with patch.object(m,"github_json",fetch):
+            with patch.object(m,"confirm",lambda _:False): self.cli("--self-update")
+            self.assertEqual(m.DEST.read_bytes(),current)
+            self.cli("--self-update")
+        self.assertEqual(m.DEST.read_bytes(),raw)
+        self.assertEqual(m.CONFIG.read_bytes(),cfg); self.assertEqual(m.old_plist(),plist)
+        self.assertEqual(self.calls,[])
+        self.assertTrue(all(c in ("commits/main","contents/llama-service?ref="+"a"*40) for c in calls))
+
+    def test_self_update_bad_blob_bad_syntax_downgrade_or_foreign(self):
+        self.install()
+        current=m.DEST.read_bytes()
+        def attempt(raw,error,sha=None):
+            digest=sha or hashlib.sha1(f"blob {len(raw)}\0".encode()+raw).hexdigest()
+            listing={"type":"file","path":"llama-service","encoding":"base64","size":len(raw),
+                     "sha":digest,"content":base64.b64encode(raw).decode()}
+            with patch.object(m,"github_json",lambda endpoint:{"sha":"a"*40} if endpoint=="commits/main" else listing):
+                self.cli("--self-update",error=error)
+            self.assertEqual(m.DEST.read_bytes(),current)
+        attempt(current,"SHA/size mismatch","0"*40)
+        attempt(current+b"\nINVALID SYNTAX!","Invalid manager source")
+        attempt(current.replace(b'VERSION = "0.2.0"',b'VERSION = "0.1.0"'),"downgrade")
+        m.DEST.write_text("#!/bin/sh\necho external")
+        self.cli("--self-update",error="Unrecognized manager source")
+        self.assertEqual(m.DEST.read_text(),"#!/bin/sh\necho external")
+
+    def test_self_update_refuses_symlink(self):
+        self.install()
+        m.DEST.unlink(); m.DEST.symlink_to(self.binary)
+        self.cli("--self-update",error="Recognized installed manager")
+        self.assertEqual(self.binary.read_text(),"fake executable")
 
     def test_hf_resolver_exact_quant(self):
         listing={"sha":"a"*40,"siblings":[{"rfilename":"Model-Q4_K_M.gguf","lfs":{"size":10,"sha256":"b"*64}},{"rfilename":"Model-Q8_0.gguf","lfs":{"size":10,"sha256":"c"*64}}]}
