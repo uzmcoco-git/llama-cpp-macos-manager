@@ -1,6 +1,6 @@
 # llama.cpp macOS Yöneticisi
 
-[English](README.md) | **Türkçe** · **v0.1.0 · ön sürüm · donanım testi bekliyor**
+[English](README.md) | **Türkçe** · **v0.2.0 · ön sürüm adayı · donanım testi bekliyor**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE) [![Tests](https://github.com/uzmcoco-git/llama-cpp-macos-manager/actions/workflows/tests.yml/badge.svg)](https://github.com/uzmcoco-git/llama-cpp-macos-manager/actions/workflows/tests.yml) [![Release](https://img.shields.io/github/v/release/uzmcoco-git/llama-cpp-macos-manager?include_prereleases)](https://github.com/uzmcoco-git/llama-cpp-macos-manager/releases)
 
@@ -49,26 +49,28 @@ Kalıcı PATH için export satırını `~/.zshrc` dosyana ekleyebilirsin. Ya da 
 | `--check` | Homebrew'ün mevcut paket kataloğuna göre llama.cpp güncelleme kontrolü. |
 | `--update` | Homebrew kataloğunu yenileyip yalnızca llama.cpp paketini günceller. |
 | `--status [--json]` | Model, bağlam, servis, API, uyku durumu, sürüm ve süreç belleği. |
-| `--test [--compare] [--json]` | Gerçek prompt/üretim hızını ölçer ve eşdeğer önceki ölçümle kıyaslar. |
+| `--test [--compare] [--json]` | Gerçek prompt/üretim hızını ölçer; eşleşen son ölçümle otomatik kıyaslar. `--compare` uyumluluk için korunur. |
 | `--list-model` | Hazır seçenekler ve indirilmiş modeller. |
 | `--set-model [MODEL]` | Model seç/değiştir; eski modeller korunur. |
 | `--download-model [MODEL]` | Aktif servisi değiştirmeden model indir. |
 | `--remove-model [MODEL]` | Onayla aktif olmayan modeli kaldır; geri dönüş modeli korunur. |
-| `--start`, `--enable` | Servisi başlat ve oturum açıldığında otomatik çalıştır. |
-| `--stop`, `--disable` | Servisi durdur ve otomatik başlangıcı kapat. |
+| `--start` / `--stop` | Otomatik başlangıca dokunmadan mevcut servisi başlat/durdur. |
+| `--enable` / `--disable` | Mevcut servis durumuna dokunmadan oturum açılışındaki otomatik başlangıcı aç/kapat. |
 | `--restart` | Yeniden başlat. |
 | `--logs` | Son servis günlüklerini göster. |
 | `--doctor` | Model, macOS, Homebrew, Metal ve servis teşhisi. |
-| `--config [--json]` | Güncel ayarları göster. |
+| `--config [--json]` | Tüm yapılandırmayı göster. |
+| `--get-params [--json]` | Düzenlenebilir çalışma parametrelerini göster. |
 | `--set-context TOKENS` | Bağlam uzunluğunu değiştir. |
 | `--set-params KEY=VALUE ...` | GPU katmanı, thread, batch, micro-batch, cache, attention, uyku ve port ayarları. |
+| `--reset-params` | Model, takma ad ve port korunarak varsayılan çıkarım ayarlarına döner. |
 | `--set-profile fast\|balanced\|long` | 2K/4K/8K başlangıç parametreleri (donanım testi bekliyor). |
 | `--idle-timeout SECONDS` | Kullanılmadığında bellek boşaltma; varsayılan 300 sn, -1 kapalı. |
 | `--disk-usage [--json]` | Projeye ait modellerin disk kullanımı. |
 | `--export-config FILE`, `--import-config FILE` | Yapılandırmayı dışa/içe aktarır. |
 | `--rollback` | Eski çalışan ayarlara ve mevcutsa eski çalıştırılabilir dosyaya döner. |
 | `--dry-run` | İşlemi uygulamadan planı göster. |
-| `--self-update` | **Beklemede:** güvenilir GitHub sürümü ve sağlama toplamı belirlenecek. |
+| `--self-update` | Sabit GitHub commit dosyasını doğrular ve onayla yalnızca kurulu yönetici komutunu günceller. |
 | `--migrate` | Önceki uyumlu servisi onayla devralır. |
 
 Eski `llama-service model`, `start`, `stop`, `update` gibi komutlar da desteklenir.
@@ -76,10 +78,43 @@ Eski `llama-service model`, `start`, `stop`, `update` gibi komutlar da desteklen
 ## Yapılandırma
 
 - Yönetim komutu: `~/.local/bin/llama-service`
-- Servis: `~/Library/LaunchAgents/local.llama-server.plist`
+- Oturum açılış kaydı (yalnızca etkinse): `~/Library/LaunchAgents/local.llama-server.plist`
+- Asıl çalışma plist dosyası: `~/Library/Application Support/llama-service/agent.plist`
 - Ayarlar, model dosyaları, kayıtlar ve benchmark geçmişi: `~/Library/Application Support/llama-service/`
 
 Değişiklikten önce yapılandırma doğrulanır, meşgul servis korunur, indirilen modeller SHA-256 ile kontrol edilir. Hata durumunda önceki yapılandırma geri yüklenir ve önceki servis tekrar başlatılmaya çalışılır. Homebrew eski paket ve bağımlılıklarını kaldırdıysa ikili dosya geri dönüşü garanti edilemez.
+
+### Servis ve otomatik başlangıç
+
+v0.2.0 ile anlık çalışma ve oturum açılışındaki otomatik başlangıç ayrıdır:
+
+```sh
+llama-service --start
+llama-service --disable  # servis şimdi çalışır; sonraki girişte otomatik başlamaz
+llama-service --stop     # şimdi durdur; otomatik başlangıç kapalı kalsın
+llama-service --enable   # sonraki giriş kaydı yapılır; servis şimdi başlamaz
+llama-service --status
+```
+
+Asıl çalışma plist'i LaunchAgents dışında tutulur ve gerektiğinde yüklenir. Oturum açılış plist'i yalnızca otomatik başlangıç açıksa bulunur. Durumda `service_loaded` ve `login_startup` ayrı gösterilir. v0.1.0 kurulumunda eski otomatik başlangıç durumu (launchd'nin eski devre dışı bırakma kaydı dahil) ilk düzenlemede korunur. Yalnızca yönetici komutunu güncellemek servisi değiştirmez veya yeniden başlatmaz. Bu davranış launchd simülasyonunda test edildi; gerçek Mac'te oturum açma/kapatma ve çalışma testi henüz yapılmadı. Eski birleşik davranış için `llama-service --enable && llama-service --start` veya `llama-service --stop && llama-service --disable` kullanılabilir.
+
+### Parametre yönetimi
+
+```sh
+llama-service --get-params --json
+llama-service --set-params context=4096 threads=4 batch=256 ubatch=128
+llama-service --reset-params
+```
+
+Anahtarlar: `context`, `gpu_layers`, `threads`, `batch`, `ubatch`, `cache_k`, `cache_v`, `flash_attn`, `idle_seconds`, `port`. Model, API takma adı ve port korunur; 4K bağlam, 99 GPU katmanı, 4 thread, 256/128 batch, q8_0 önbellek, flash attention ve 300 saniye uyku varsayılanına dönülür. Çalışan ve boş serviste değişiklikler sağlık kontrolünden geçirilir; hata halinde geri alınır. Durdurulmuş servis başlatılmaz.
+
+### Yöneticinin kendisini güncelleme
+
+```sh
+llama-service --self-update
+```
+
+Sabit resmi GitHub deposunun HTTPS API'sinden main commit'i çözülerek yalnızca o commit'teki dosya indirilir. Git blob SHA-1 özeti, boyut ve Python sözdizimi doğrulanır. Eski sürüme dönüş, yabancı dosya ve sembolik bağlantı reddedilir. Kaynak gösterilir, onay alınır ve yalnızca kurulu yönetici komutu atomik olarak değiştirilir; indirilen Python çalıştırılmaz. Bu, GitHub verisiyle tutarlılık kontrolüdür; bağımsız imza veya kod denetimi değildir. Homebrew, servis, model ve ayarlar korunur. v0.1.0'da self-update kapalı olduğundan v0.2.0 yayımlandığında paketi bir kez indirip içinden `python3 ./llama-service --install` çalıştır; mevcut yönetilen servis yeniden başlatılmadan komut yenilenir.
 
 ## Performans
 
@@ -95,7 +130,7 @@ llama-service --idle-timeout 300
 llama-service --set-params threads=4 batch=256 ubatch=128
 ```
 
-Test, önbelleksiz gerçek sunucu üretimi kullanır. Varsayılan giriş 1024, çıkış 64 tokendır. Karşılaştırma aynı model SHA-256, ayarlar ve token sayısı ile yapılır. Gösterilen bellek, test sonrası sunucu süreç RSS değeridir; tepe GPU/Metal bellek ölçümü değildir. Sabit referans hız veya tahmini performans sayısı kullanılmaz. Test sırasında başka istemci kullanmamak gerekir.
+Test, önbelleksiz gerçek sunucu üretimi kullanır. Varsayılan giriş 1024, çıkış 64 tokendır. Ölçümden önce model SHA-256 yeniden hesaplanır, yapılandırılan backend (GPU aktarımı için Metal aygıtı) kontrol edilir. Zamanlı ölçüm öncesi/sonrası API takma adı ve sunucu bildiriyorsa model yolu doğrulanır; parametre veya ağırlık dosyası değişirse sonuç kaydedilmez. Geçmiş 10 MiB ile sınırlıdır, dolduğunda arşivlenmelidir. Karşılaştırma aynı doğrulanmış model SHA-256, ayarlar, backend, Mac modeli/belleği ve token sayısıyla otomatik yapılır; derleme farklı olabilir. v0.1.0 kayıtları saklanır fakat doğrulama alanları olmadığından referans olarak kullanılmaz. Eşleşen kayıt yoksa yüzde uydurulmaz. Gösterilen bellek, test sonrası sunucu süreç RSS değeridir; tepe GPU/Metal bellek ölçümü değildir. Sabit referans hız veya tahmini performans sayısı kullanılmaz. Test sırasında başka istemci kullanmamak gerekir.
 
 Uyku süresi dolduğunda llama.cpp'nin yerleşik uyku özelliği modeli ve KV cache'i boşaltır; yeni istek geldiğinde tekrar yükler. Özellik desteklenmiyorsa script ayarı uygulamaz. 8 GB Mac'te 2K/4K/8K profilleri başlangıç ayarıdır; performans değerleri gerçek testle belirlenecek.
 
@@ -125,7 +160,7 @@ python3 ./llama-service --help
 python3 ./llama-service --install --dry-run --json
 ```
 
-Gerçek Mac kontrol listesi için [TESTING.md](TESTING.md). v0.1.0 ön sürümü GitHub’da yayımlandı. [TEST_RESULTS.md](TEST_RESULTS.md) dosyasına bak.
+Gerçek Mac kontrol listesi için [TESTING.md](TESTING.md). v0.1.0 ön sürümü GitHub’da yayımlandı; v0.2.0 adayı yayın onayı ve gerçek Mac testlerini bekliyor. [TEST_RESULTS.md](TEST_RESULTS.md) dosyasına bak.
 
 ## İlgili projeler ve kaynaklar
 

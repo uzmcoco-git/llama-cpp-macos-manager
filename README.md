@@ -1,6 +1,6 @@
 # llama.cpp macOS Manager
 
-**English** | [Türkçe](README.tr.md) · **v0.1.0 · pre-release · hardware testing pending**
+**English** | [Türkçe](README.tr.md) · **v0.2.0 · pre-release candidate · hardware testing pending**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE) [![Tests](https://github.com/uzmcoco-git/llama-cpp-macos-manager/actions/workflows/tests.yml/badge.svg)](https://github.com/uzmcoco-git/llama-cpp-macos-manager/actions/workflows/tests.yml) [![Release](https://img.shields.io/github/v/release/uzmcoco-git/llama-cpp-macos-manager?include_prereleases)](https://github.com/uzmcoco-git/llama-cpp-macos-manager/releases)
 
@@ -49,26 +49,28 @@ Add the export line to `~/.zshrc` if desired, or use `~/.local/bin/llama-service
 | `--check` | Check available llama.cpp update using current Homebrew metadata. |
 | `--update` | Update Homebrew metadata and upgrade only the llama.cpp formula; keep the previous keg where Homebrew permits. |
 | `--status [--json]` | Model, context, service, API health, sleep state, version and server RSS. |
-| `--test [--compare] [--json]` | Real inference performance test; stores actual results and compares matching earlier settings. |
+| `--test [--compare] [--json]` | Real inference performance test; automatically compares the latest matching recorded benchmark; `--compare` remains compatible. |
 | `--list-model` / `--list-models` | Presets and managed downloaded models. |
 | `--set-model [MODEL]` | Select/download a model and change only active model selection. Other models remain. |
 | `--download-model [MODEL]` | Download without switching or restarting. |
 | `--remove-model [MODEL]` | Confirm removal of inactive managed model, protecting active/rollback models. |
-| `--start`, `--enable` | Enable login startup and start server. |
-| `--stop`, `--disable` | Stop and disable login startup until explicitly started. |
+| `--start` / `--stop` | Start or stop the current server without changing login startup. |
+| `--enable` / `--disable` | Enable or disable login startup without changing the current runtime. |
 | `--restart` | Restart inactive/idle server, checking health afterwards. |
 | `--logs` | Recent server output and errors. |
 | `--doctor` | Diagnostic checks for platform, package, model, Metal devices and service. |
-| `--config [--json]` | Show current settings. |
+| `--config [--json]` | Show complete configuration. |
+| `--get-params [--json]` | Show editable runtime parameters. |
 | `--set-context TOKENS` | Set context length. |
 | `--set-params KEY=VALUE ...` | Validated GPU layers, threads, batch, micro-batch, cache, attention, idle or port settings. |
+| `--reset-params` | Restore default inference tunables; preserve model, alias and port. |
 | `--set-profile fast\|balanced\|long` | Initial 2K/4K/8K profiles. Hardware validation pending. |
 | `--idle-timeout SECONDS` | Enable idle memory unloading (default 300; -1 disables). Requires recent llama.cpp. |
 | `--disk-usage [--json]` | Managed model sizes and unique model bytes. |
 | `--export-config FILE`, `--import-config FILE` | Export/import validated settings without transferring weights. |
 | `--rollback` | Restore previous settings and binary if that Homebrew keg remains available. |
 | `--dry-run` | Preview a requested operation without writing, downloading or starting a process. |
-| `--self-update` | **Reserved, disabled** until a trusted release URL/checksum exists. |
+| `--self-update` | Verify pinned GitHub source and ask before replacing only the installed manager. |
 | `--migrate` | Explicitly adopt a compatible older LaunchAgent. |
 
 Legacy commands such as `llama-service model`, `start`, `stop`, and `update` are also accepted.
@@ -87,11 +89,44 @@ llama-service --set-model openbmb/MiniCPM5-2B-GGUF:Q4_K_M
 The API alias stays `local-model` on new installations; migration keeps the old alias. Models are downloaded by exact quantization suffix from a pinned commit, checksummed before use, and kept in a project-specific directory. Private/gated, sharded and ambiguous GGUF files are not supported in this release. Some published models require substantial memory for weights plus KV cache; not all models will fit every Mac.
 
 - Command: `~/.local/bin/llama-service`
-- Agent: `~/Library/LaunchAgents/local.llama-server.plist`
+- Login registration (only when enabled): `~/Library/LaunchAgents/local.llama-server.plist`
+- Canonical runtime agent: `~/Library/Application Support/llama-service/agent.plist`
 - Config, previous config, model index, verified GGUF weights, history and logs: `~/Library/Application Support/llama-service/`
 - Homebrew package lives in its usual prefix and is not deleted by this manager.
 
 Service configuration is generated from validated data; no arbitrary shell strings or imported commands are executed. The manager checks whether the server is idle before replacing a running configuration, uses a lock to prevent overlapping manager operations, and checks the new server. A failed reconfiguration restores the preceding service files and attempts to restart the previous loaded state. Homebrew upgrades are best-effort recoverable while the retained old binary and dependencies still exist. Power loss or manually removed Homebrew dependencies may require recovery. Use `--logs` and `--doctor` if the server is not ready.
+
+### Runtime and login startup
+
+As of v0.2.0:
+
+```sh
+llama-service --start
+llama-service --disable  # server remains loaded now; no automatic start next login
+llama-service --stop     # stop now; keep login startup disabled
+llama-service --enable   # register next-login startup; server remains stopped now
+llama-service --status
+```
+
+The canonical plist is kept outside LaunchAgents and bootstrapped explicitly. The login plist is registered only when startup is enabled. Status reports `service_loaded` and `login_startup` independently. A v0.1.0 installation's previous startup setting, including a legacy disabled launchd override, is preserved during conversion. Merely replacing the manager script does not change or restart the service. Lifecycle tests use a simulation; actual login/logout and bootstrap behavior require a real Mac test. To intentionally keep the old combined operation, run `llama-service --enable && llama-service --start` or `llama-service --stop && llama-service --disable`.
+
+### Parameter management
+
+```sh
+llama-service --get-params --json
+llama-service --set-params context=4096 threads=4 batch=256 ubatch=128
+llama-service --reset-params
+```
+
+Editable keys: `context`, `gpu_layers`, `threads`, `batch`, `ubatch`, `cache_k`, `cache_v`, `flash_attn`, `idle_seconds`, `port`. Reset restores 4K context, 99 GPU layers, 4 threads, 256/128 batch sizes, q8_0 caches, flash attention on and 300-second idle sleep; model, API alias and port are kept. Running, idle services are health-checked and rolled back on failure. Stopped servers remain stopped.
+
+### Update the manager itself
+
+```sh
+llama-service --self-update
+```
+
+The fixed official repository's GitHub HTTPS API resolves main once and returns the exact file at that commit. The Git blob SHA-1, size and Python syntax are checked. Downgrades, foreign files and symbolic links are refused. The source is shown and confirmation is required before atomically replacing the installed manager; downloaded Python is not executed. This is consistency with GitHub metadata, not an independent signature or source audit. Homebrew, services, models and settings are untouched. To first migrate from v0.1.0 (where self-update was disabled), download the v0.2.0 package once published and run `python3 ./llama-service --install`; the existing managed install is refreshed without restarting.
 
 ## Performance
 
@@ -104,7 +139,7 @@ llama-service --idle-timeout 300
 llama-service --set-params threads=4 batch=256 ubatch=128
 ```
 
-Benchmarks use a synthetic tokenized input (1,024 input / 64 output by default), an uncached timed completion, and a warmup. Actual prompt and generation counts are verified. Comparisons require an identical model SHA-256, settings and token counts. Benchmark RSS is a post-test **process resident-memory measurement**, not peak Metal or GPU usage. No invented reference speed or temperature is shown. Ensure other clients are idle while benchmarking; a new client could still submit a request during the run.
+Benchmarks use a synthetic tokenized input (1,024 input / 64 output by default), an uncached timed completion, and a warmup. Actual prompt and generation counts are verified. The cached model is rehashed before measurement and the configured backend is checked (Metal device availability for offload). The API alias and, when exposed by the server, the model path are checked before and after the timed run; parameter or weight-file changes invalidate the result. Benchmark history is bounded to 10 MiB; archive it before adding new results if full. Automatic comparisons require the same verified model SHA-256, settings, configured backend, Mac model/memory and token counts; builds may differ. Older v0.1.0 records are retained but excluded as baselines because their verification fields differ. No percentage is invented. Benchmark RSS is a post-test **process resident-memory measurement**, not peak Metal or GPU usage. No invented reference speed or temperature is shown. Ensure other clients are idle while benchmarking; a new client could still submit a request during the run.
 
 Idle sleep is provided by llama.cpp's [native sleep-on-idle option](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md#sleeping-on-idle). A new inference request automatically reloads the model. The manager checks support before applying the flag. The 2K/4K/8K profiles are starting points, not verified optimal settings.
 
@@ -151,7 +186,7 @@ python3 ./llama-service --help
 python3 ./llama-service --install --dry-run --json
 ```
 
-See [TESTING.md](TESTING.md) for an actual Mac test checklist before release. The public v0.1.0 pre-release is available. Self-update is intentionally disabled pending a trusted integrity mechanism.
+See [TESTING.md](TESTING.md) for an actual Mac test checklist before release. The public v0.1.0 pre-release is available; v0.2.0 is a candidate awaiting publication approval and Mac hardware tests.
 
 See [TEST_RESULTS.md](TEST_RESULTS.md) for the automated and hardware validation status.
 

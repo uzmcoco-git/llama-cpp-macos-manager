@@ -1,12 +1,18 @@
-# Pre-release test result — 2026-12-25
+# Pre-release candidate test results — v0.2.0
 
-- 17 automated unit/integration-simulation tests: all passed.
-- Python compilation, CLI help and dry-run: passed.
-- Verified official Hugging Face metadata includes the Phi-4 Mini Q4_K_M pinned revision, filename, byte size and SHA-256 expected by the downloader.
-- No real model weights were downloaded as part of these tests.
+## Software checks (2026-12-25)
 
-Tested: install and plist generation, model menu/download, checksum failure/success, preserving a busy service, model switch, rollback after failed model loading or generation, stopped-state preservation, validated parameter changes, idle flag capability checks, benchmark history and matched comparisons, export/import, update failure recovery, diagnostics, migration, uninstall confirmation and protecting unmanaged files.
+- 33 isolated unit/CLI integration-simulation tests passed (Linux cloud host; external commands, launchd and model API mocked).
+- Python syntax, actual CLI `--help` and install/self-update/reset-params JSON dry runs passed.
+- Current official GitHub source was independently fetched using the new pinned-commit API path: commit `155be13625912a24fc4faebc087cb1d3721155d8`, 39,545 bytes, Git blob SHA/size and Python syntax matched; the official public source at test time was v0.1.0. No actual installed command was replaced during this network read.
+- Runtime/login independence tested in all four mocked states, including a legacy disabled override, model/config rollback preserving startup, and guarded external login registration and symlinked LaunchAgents directory; failed legacy migration restores the original disabled override and runtime. No actual launchd service was loaded.
+- Verified model identity rehash, API alias, reported model path, active configuration/weight-file identity and configured backend validation before/after measurement, automatic matching benchmark comparison, rejection of corrupt and legacy baselines and oversized history, and no invented reference performance.
+- Source update tests verified pinned commit lookup, checksum/size and syntax rejection, downgrade protection, cancellation, symbolic link and foreign destination refusal, atomic replacement and no execution of downloaded source or service mutation. The installed candidate update path itself has not been exercised against a newly published v0.2.0 commit.
 
-Not yet tested: actual M1 Metal acceleration, Homebrew package behavior, actual launchd lifecycle, complete real model file download, real inference or idle memory unloading. See TESTING.md for the hardware acceptance checklist. The public v0.1.0 pre-release is available. [GitHub Actions run #1](https://github.com/uzmcoco-git/llama-cpp-macos-manager/actions/runs/51824829566) passed on Ubuntu and macOS. These were simulated tests, not a real Metal inference benchmark.
+## Historical v0.1.0 validation
 
-`--self-update` is intentionally inactive pending a trusted self-update integrity mechanism.
+The 17 original isolated automated tests passed. [GitHub Actions run #1](https://github.com/uzmcoco-git/llama-cpp-macos-manager/actions/runs/51824829566) passed on Ubuntu and macOS; tests simulated Homebrew and launchd. Official Hugging Face metadata was verified for the default Phi-4 Mini Q4_K_M file. No real model weights or GPU inference were exercised.
+
+## Still pending
+
+Actual M1/Metal inference, real Homebrew upgrade and rollback, launchd boot/login/logout lifecycle and service behavior, full real model download, real benchmark and idle memory freeing. See [TESTING.md](TESTING.md). This candidate has not been publicly released or run through GitHub CI. Simulated results are not physical Mac performance results.
