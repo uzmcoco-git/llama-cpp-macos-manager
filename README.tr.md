@@ -1,8 +1,8 @@
-# llama.cpp macOS Servis Yöneticisi
+# llama.cpp macOS Yöneticisi
 
 [English](README.md) | **Türkçe** · **v0.1.0 · ön sürüm · donanım testi bekliyor**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE) [![Tests](https://github.com/UZMCO/llama-cpp-macos-service/actions/workflows/tests.yml/badge.svg)](https://github.com/UZMCO/llama-cpp-macos-service/actions/workflows/tests.yml) [![Release](https://img.shields.io/github/v/release/UZMCO/llama-cpp-macos-service?include_prereleases)](https://github.com/UZMCO/llama-cpp-macos-service/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE) [![Tests](https://github.com/uzmcoco-git/llama-cpp-macos-manager/actions/workflows/tests.yml/badge.svg)](https://github.com/uzmcoco-git/llama-cpp-macos-manager/actions/workflows/tests.yml) [![Release](https://img.shields.io/github/v/release/uzmcoco-git/llama-cpp-macos-manager?include_prereleases)](https://github.com/uzmcoco-git/llama-cpp-macos-manager/releases)
 
 [Değişiklikler](CHANGELOG.md) · [Katkı](CONTRIBUTING.md) · [Güvenlik](SECURITY.md) · [Test sonuçları](TEST_RESULTS.md)
 
@@ -130,7 +130,8 @@ Gerçek Mac kontrol listesi için [TESTING.md](TESTING.md). v0.1.0 ön sürümü
 ## İlgili projeler ve kaynaklar
 
 - [llama.cpp](https://github.com/ggml-org/llama.cpp)
-- [Fedora NVIDIA MX150 sürümü](https://github.com/UZMCO/llama-cpp-cuda-mx150)
+- [Genel Linux yöneticisi](https://github.com/uzmcoco-git/llama-cpp-linux-manager)
+- [Fedora NVIDIA MX150 sürümü](https://github.com/uzmcoco-git/llama-cpp-cuda-mx150)
 
 ## Lisans
 

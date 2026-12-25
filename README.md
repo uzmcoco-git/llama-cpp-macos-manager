@@ -1,8 +1,8 @@
-# llama.cpp macOS Service Manager
+# llama.cpp macOS Manager
 
 **English** | [Türkçe](README.tr.md) · **v0.1.0 · pre-release · hardware testing pending**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE) [![Tests](https://github.com/UZMCO/llama-cpp-macos-service/actions/workflows/tests.yml/badge.svg)](https://github.com/UZMCO/llama-cpp-macos-service/actions/workflows/tests.yml) [![Release](https://img.shields.io/github/v/release/UZMCO/llama-cpp-macos-service?include_prereleases)](https://github.com/UZMCO/llama-cpp-macos-service/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE) [![Tests](https://github.com/uzmcoco-git/llama-cpp-macos-manager/actions/workflows/tests.yml/badge.svg)](https://github.com/uzmcoco-git/llama-cpp-macos-manager/actions/workflows/tests.yml) [![Release](https://img.shields.io/github/v/release/uzmcoco-git/llama-cpp-macos-manager?include_prereleases)](https://github.com/uzmcoco-git/llama-cpp-macos-manager/releases)
 
 [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Test results](TEST_RESULTS.md)
 
@@ -158,7 +158,8 @@ See [TEST_RESULTS.md](TEST_RESULTS.md) for the automated and hardware validation
 ## Related projects and upstream
 
 - [llama.cpp](https://github.com/ggml-org/llama.cpp)
-- [Fedora NVIDIA MX150 version](https://github.com/UZMCO/llama-cpp-cuda-mx150)
+- [General Linux manager](https://github.com/uzmcoco-git/llama-cpp-linux-manager)
+- [Fedora NVIDIA MX150 version](https://github.com/uzmcoco-git/llama-cpp-cuda-mx150)
 
 ## License
 

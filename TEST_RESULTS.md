@@ -7,6 +7,6 @@
 
 Tested: install and plist generation, model menu/download, checksum failure/success, preserving a busy service, model switch, rollback after failed model loading or generation, stopped-state preservation, validated parameter changes, idle flag capability checks, benchmark history and matched comparisons, export/import, update failure recovery, diagnostics, migration, uninstall confirmation and protecting unmanaged files.
 
-Not yet tested: actual M1 Metal acceleration, Homebrew package behavior, actual launchd lifecycle, complete real model file download, real inference or idle memory unloading. See TESTING.md for the hardware acceptance checklist. The public v0.1.0 pre-release is available. [GitHub Actions run #1](https://github.com/UZMCO/llama-cpp-macos-service/actions/runs/51824829566) passed on Ubuntu and macOS. These were simulated tests, not a real Metal inference benchmark.
+Not yet tested: actual M1 Metal acceleration, Homebrew package behavior, actual launchd lifecycle, complete real model file download, real inference or idle memory unloading. See TESTING.md for the hardware acceptance checklist. The public v0.1.0 pre-release is available. [GitHub Actions run #1](https://github.com/uzmcoco-git/llama-cpp-macos-manager/actions/runs/51824829566) passed on Ubuntu and macOS. These were simulated tests, not a real Metal inference benchmark.
 
 `--self-update` is intentionally inactive pending a trusted self-update integrity mechanism.
