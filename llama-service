@@ -1,0 +1,826 @@
+#!/usr/bin/env python3
+"""User-level llama.cpp service manager for Apple Silicon. Standard library only."""
+import argparse
+import contextlib
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import plistlib
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+
+VERSION = "0.1.0"
+LABEL = "local.llama-server"
+HOME = Path.home()
+ROOT = HOME / "Library" / "Application Support" / "llama-service"
+PLIST = HOME / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+DEST = HOME / ".local" / "bin" / "llama-service"
+LOGS = ROOT / "logs"
+MODELS = ROOT / "models"
+CONFIG = ROOT / "config.json"
+PREVIOUS = ROOT / "previous.json"
+INDEX = ROOT / "models.json"
+HISTORY = ROOT / "benchmarks.jsonl"
+DOMAIN = f"gui/{os.getuid()}"
+TARGET = f"{DOMAIN}/{LABEL}"
+os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", "")
+PRESETS = {
+    "Phi-4 Mini 3.8B": "unsloth/Phi-4-mini-instruct-GGUF:Q4_K_M",
+    "MiniCPM5 2B": "openbmb/MiniCPM5-2B-GGUF:Q4_K_M",
+    "Qwen3.5 2B": "unsloth/Qwen3.5-2B-GGUF:Q4_K_M",
+    "Granite 4.2 3B": "ibm-granite/granite-4.2-3b-GGUF:Q4_K_M",
+    "Qwen2.5-Coder 1.5B": "Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF:Q4_K_M",
+}
+DEFAULT = dict(schema=1, model=next(iter(PRESETS.values())), alias="local-model",
+               context=4096, gpu_layers=99, threads=4, batch=256, ubatch=128,
+               cache_k="q8_0", cache_v="q8_0", flash_attn="on", idle_seconds=300,
+               port=8080)
+PROFILES = {
+    "fast": dict(context=2048, batch=256, ubatch=128),
+    "balanced": dict(context=4096, batch=256, ubatch=128),
+    "long": dict(context=8192, batch=256, ubatch=128),
+}
+PARAMETERS = {"context", "gpu_layers", "threads", "batch", "ubatch", "cache_k",
+              "cache_v", "flash_attn", "idle_seconds", "port"}
+
+
+class Error(Exception):
+    pass
+
+
+def die(message):
+    raise Error(message)
+
+
+def message(value):
+    print(value, file=sys.stderr)
+
+
+def run(*cmd, check=True, capture=True, env=None):
+    try:
+        return subprocess.run([str(x) for x in cmd], text=True, check=check,
+                              capture_output=capture, env=env)
+    except FileNotFoundError:
+        die(f"Missing command: {cmd[0]}")
+    except subprocess.CalledProcessError as exc:
+        die(f"{cmd[0]} failed: {(exc.stderr or exc.stdout or '').strip()[:500]}")
+
+
+def read_json(path, default=None):
+    if ROOT.is_symlink(): die("Refusing symbolic-link project directory.")
+    if path.is_symlink():
+        die(f"Refusing symbolic link: {path}")
+    if not path.exists():
+        if default is not None:
+            return default
+        die(f"Missing {path.name}. Run --install first.")
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        die(f"Invalid {path.name}: {exc}")
+
+
+def atomic_bytes(path, data, mode=0o600):
+    if ROOT.is_symlink(): die("Refusing symbolic-link project directory.")
+    if path.is_symlink():
+        die(f"Refusing symbolic link: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".tmp-", delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+            os.chmod(tmp, mode)
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def atomic_json(path, value):
+    atomic_bytes(path, (json.dumps(value, indent=2) + "\n").encode())
+
+
+def safe_model_id(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+", value):
+        die("Use OWNER/REPO:QUANT (e.g. unsloth/Phi-4-mini-instruct-GGUF:Q4_K_M).")
+    owner, rest = value.split("/")
+    repo, quant = rest.split(":")
+    if any(x in (".", "..") for x in (owner, repo, quant)):
+        die("Invalid model identifier.")
+    return value
+
+
+def validate(cfg):
+    if not isinstance(cfg, dict) or set(cfg) != set(DEFAULT):
+        die("Configuration keys do not match the supported schema.")
+    if type(cfg["schema"]) is not int or cfg["schema"] != 1:
+        die("Unsupported configuration schema.")
+    safe_model_id(cfg["model"])
+    if not isinstance(cfg["alias"], str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", cfg["alias"]):
+        die("Invalid API alias.")
+    limits = {"context": (512,32768), "gpu_layers": (0,999), "threads": (1,64),
+              "batch": (1,2048), "ubatch": (1,2048), "idle_seconds": (-1,86400),
+              "port": (1024,65535)}
+    for k,(a,b) in limits.items():
+        if type(cfg[k]) is not int or not a <= cfg[k] <= b:
+            die(f"Invalid {k}; expected {a}..{b}.")
+    if cfg["ubatch"] > cfg["batch"]:
+        die("ubatch cannot exceed batch.")
+    if cfg["idle_seconds"] == 0:
+        die("idle_seconds must be -1 (disabled) or a positive number.")
+    for k in ("cache_k","cache_v"):
+        if cfg[k] not in ("f16","q8_0","q4_0"):
+            die(f"Invalid {k}.")
+    if cfg["flash_attn"] not in ("on","off","auto"):
+        die("flash_attn must be on, off, or auto.")
+    if cfg["cache_v"] != "f16" and cfg["flash_attn"] != "on":
+        die("Quantized V cache requires flash attention on.")
+    return cfg
+
+
+def settings():
+    return validate(read_json(CONFIG))
+
+
+def guard():
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        die("This manager targets macOS on Apple Silicon.")
+    if os.getuid() == 0:
+        die("Run as your normal user, without sudo.")
+
+
+@contextlib.contextmanager
+def lock():
+    if ROOT.is_symlink():
+        die("Refusing symbolic-link project directory.")
+    ROOT.mkdir(parents=True, exist_ok=True)
+    # Lock remains as a small file; closing the descriptor releases it.
+    lock_path=ROOT/".lock"
+    if lock_path.is_symlink(): die("Refusing symbolic-link lock file.")
+    with lock_path.open("a") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            die("Another llama-service operation is running.")
+        yield
+
+
+def choose_model(value=None):
+    if value:
+        return safe_model_id(value)
+    if not sys.stdin.isatty():
+        die("Provide OWNER/REPO:QUANT when running without a terminal.")
+    entries = list(PRESETS.items())
+    for i,(name,identifier) in enumerate(entries,1):
+        print(f"{i}) {name}: {identifier}")
+    print(f"{len(entries)+1}) Custom Hugging Face GGUF\n0) Cancel")
+    choice = input("Select [1]: ").strip() or "1"
+    if choice == "0":
+        die("Cancelled.")
+    if choice == str(len(entries)+1):
+        return safe_model_id(input("OWNER/REPO:QUANT: ").strip())
+    if not choice.isdigit() or not 1 <= int(choice) <= len(entries):
+        die("Invalid selection.")
+    return entries[int(choice)-1][1]
+
+
+def brew():
+    path = shutil.which("brew")
+    if not path:
+        die("Homebrew is required. Install it from https://brew.sh/ first.")
+    return path
+
+
+def brew_binary():
+    p = Path(run(brew(),"--prefix","llama.cpp").stdout.strip()) / "bin/llama-server"
+    if not p.is_file() or not os.access(p,os.X_OK):
+        die("llama-server is not installed. Run --install.")
+    return p.resolve()
+
+
+def brew_version(binary=None):
+    result=run(binary or brew_binary(),"--version")
+    return (result.stdout+"\n"+result.stderr).strip()
+
+
+def installed_index():
+    obj = read_json(INDEX,{})
+    if not isinstance(obj,dict):
+        die("Invalid model index.")
+    return obj
+
+
+def model_path(model, index=None):
+    info = (installed_index() if index is None else index).get(model)
+    if not info or not isinstance(info,dict):
+        die("Model not downloaded: " + model)
+    sha = info.get("sha256")
+    if not isinstance(sha,str) or not re.fullmatch(r"[0-9a-f]{64}",sha):
+        die("Invalid cached model metadata.")
+    p = MODELS / (sha + ".gguf")
+    if MODELS.is_symlink() or p.is_symlink() or not p.is_file() or p.stat().st_size != info.get("size"):
+        die("Cached model missing or incomplete; download it again.")
+    with p.open("rb") as f:
+        if f.read(4) != b"GGUF":
+            die("Invalid GGUF file header.")
+    return p
+
+
+def request_json(url, data=None, timeout=20):
+    body = None if data is None else json.dumps(data).encode()
+    req = urllib.request.Request(url, data=body, headers={"Content-Type":"application/json","User-Agent":f"llama-service/{VERSION}"})
+    # Local inference is never routed through an HTTP proxy.
+    if urllib.parse.urlsplit(url).hostname=="127.0.0.1":
+        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req,timeout=timeout) as response: return json.load(response)
+    with urllib.request.urlopen(req,timeout=timeout) as response:
+        return json.load(response)
+
+
+def resolve_model(identifier):
+    repo,quant = safe_model_id(identifier).split(":")
+    info = request_json("https://huggingface.co/api/models/" + urllib.parse.quote(repo,safe="/") + "?blobs=true")
+    revision = info.get("sha","")
+    if not re.fullmatch(r"[0-9a-f]{40,64}",revision):
+        die("Hugging Face did not return a pinned revision.")
+    # Root single-file GGUF only: reject ambiguous and split/multimodal artifacts.
+    pattern = re.compile(r"(?:^|[-_.])" + re.escape(quant) + r"\.gguf$",re.I)
+    candidates = [f for f in info.get("siblings",[]) if isinstance(f.get("rfilename"),str)
+                  and "/" not in f["rfilename"] and pattern.search(f["rfilename"])
+                  and not f["rfilename"].lower().startswith("mmproj")]
+    if len(candidates)!=1:
+        die("Expected one root GGUF matching the exact quant; split or ambiguous files are not supported.")
+    file=candidates[0]; lfs=file.get("lfs") or {}
+    sha=lfs.get("sha256",""); size=lfs.get("size",file.get("size"))
+    if not re.fullmatch(r"[0-9a-f]{64}",sha) or type(size) is not int or size<=4:
+        die("Download lacks verifiable SHA-256 or size.")
+    url="https://huggingface.co/"+urllib.parse.quote(repo,safe="/")+"/resolve/"+revision+"/"+urllib.parse.quote(file["rfilename"],safe="")
+    return dict(filename=file["rfilename"],revision=revision,sha256=sha,size=size,url=url)
+
+
+def download_model(identifier):
+    identifier=safe_model_id(identifier)
+    index=installed_index()
+    if identifier in index:
+        try:
+            model_path(identifier,index)
+            message("Already downloaded: "+identifier)
+            return
+        except Error:
+            pass
+    info=resolve_model(identifier)
+    if MODELS.is_symlink():
+        die("Refusing symbolic-link model directory.")
+    MODELS.mkdir(parents=True,exist_ok=True)
+    path=MODELS/(info["sha256"]+".gguf")
+    if path.is_symlink():
+        die("Refusing symbolic-link model file.")
+    if shutil.disk_usage(MODELS).free < info["size"]+512*1024**2:
+        die("Insufficient disk space (including 512MiB safety margin).")
+    message(f"Downloading {identifier} ({info['size']/1e9:.2f} GB)")
+    with tempfile.NamedTemporaryFile(dir=MODELS,prefix=".download-",delete=False) as f:
+        tmp=Path(f.name)
+        try:
+            digest=hashlib.sha256(); count=0
+            with urllib.request.urlopen(info["url"],timeout=60) as r:
+                while True:
+                    block=r.read(1024*1024)
+                    if not block: break
+                    count+=len(block)
+                    if count>info["size"]: die("Download exceeds advertised size.")
+                    digest.update(block); f.write(block)
+            f.flush(); os.fsync(f.fileno())
+            if count!=info["size"] or digest.hexdigest()!=info["sha256"]:
+                die("Model size/checksum mismatch.")
+            with tmp.open("rb") as head:
+                if head.read(4)!=b"GGUF": die("Download is not a GGUF model.")
+            os.replace(tmp,path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    index[identifier]={k:v for k,v in info.items() if k!="url"}
+    atomic_json(INDEX,index)
+    message("Verified SHA-256; model ready.")
+
+
+def plist_args(cfg,binary):
+    validate(cfg)
+    flags=[str(binary),"-m",str(model_path(cfg["model"])),"--alias",cfg["alias"],
+           "-ngl",str(cfg["gpu_layers"]),"-c",str(cfg["context"]),"-t",str(cfg["threads"]),
+           "-b",str(cfg["batch"]),"-ub",str(cfg["ubatch"]),"-np","1",
+           "--flash-attn",cfg["flash_attn"],"-ctk",cfg["cache_k"],"-ctv",cfg["cache_v"],
+           "--host","127.0.0.1","--port",str(cfg["port"]),"--jinja"]
+    if cfg["idle_seconds"]!=-1:
+        result=run(binary,"--help"); helptext=result.stdout+result.stderr
+        if "--sleep-idle-seconds" not in helptext:
+            die("This llama.cpp build lacks idle sleep; use --idle-timeout -1 or update.")
+        flags += ["--sleep-idle-seconds",str(cfg["idle_seconds"])]
+    return flags
+
+
+def plist_data(cfg,binary):
+    return plistlib.dumps(dict(Label=LABEL,ProgramArguments=plist_args(cfg,binary),
+                         RunAtLoad=True,KeepAlive={"SuccessfulExit":False},ThrottleInterval=10,
+                         StandardOutPath=str(LOGS/"server.log"),StandardErrorPath=str(LOGS/"error.log")))
+
+
+def loaded():
+    return run("launchctl","print",TARGET,check=False).returncode==0
+
+
+def launch(enable=False):
+    if enable: run("launchctl","enable",TARGET)
+    if not loaded(): run("launchctl","bootstrap",DOMAIN,PLIST)
+
+
+def unload():
+    if loaded(): run("launchctl","bootout",TARGET)
+
+
+def old_plist():
+    if PLIST.is_symlink(): die("Refusing symbolic-link LaunchAgent.")
+    if not PLIST.exists(): return None
+    return PLIST.read_bytes()
+
+
+def verify_owned(raw):
+    try:
+        d=plistlib.loads(raw)
+        args=d["ProgramArguments"]
+        model=Path(args[args.index("-m")+1])
+        return d["Label"]==LABEL and model.parent==MODELS and bool(re.fullmatch(r"[0-9a-f]{64}\.gguf",model.name))
+    except (ValueError,KeyError,IndexError,TypeError,plistlib.InvalidFileException):
+        return False
+
+
+def api(cfg,path,data=None,timeout=10):
+    return request_json(f"http://127.0.0.1:{cfg['port']}"+path,data,timeout)
+
+
+def api_health(cfg):
+    try:
+        return api(cfg,"/health").get("status")=="ok"
+    except (OSError,ValueError): return False
+
+
+def ensure_idle(cfg):
+    if not loaded(): return
+    try:
+        props=api(cfg,"/props")
+        if isinstance(props,dict) and props.get("sleeping") is True: return
+    except (OSError,ValueError): pass
+    try:
+        slots=api(cfg,"/slots?fail_on_no_slot=1")
+        if not isinstance(slots,list) or not slots or any(s.get("is_processing") is not False for s in slots):
+            die("Model is busy or slot state is unknown. Wait or explicitly stop the service.")
+    except (OSError,ValueError):
+        die("Cannot confirm model is idle. Wait or explicitly stop the service.")
+
+
+def port_free(port):
+    with socket.socket() as s:
+        s.settimeout(.5)
+        return s.connect_ex(("127.0.0.1",port))!=0
+
+
+def wait_health(cfg,seconds=120):
+    deadline=time.monotonic()+seconds
+    while time.monotonic()<deadline:
+        if loaded() and api_health(cfg):
+            try:
+                models=api(cfg,"/v1/models").get("data",[])
+                if any(x.get("id")==cfg["alias"] for x in models): return
+            except (OSError,ValueError,AttributeError): pass
+        time.sleep(2)
+    die("Service did not become healthy. See --logs.")
+
+
+def smoke_generation(cfg):
+    try:
+        result=api(cfg,"/completion",{"prompt":"Reply briefly: OK.","n_predict":4,"ignore_eos":True,"temperature":0,"cache_prompt":False},timeout=120)
+        if result.get("timings",{}).get("predicted_n",0)<1:
+            die("Model generation smoke test failed.")
+    except (ValueError,OSError,AttributeError) as exc:
+        die("Model generation smoke test failed: "+str(exc))
+
+
+def apply_config(cfg, binary=None, initial=False, restore_running=None):
+    validate(cfg)
+    raw=old_plist()
+    # An existing manually configured agent is never overwritten without explicit migration.
+    if raw is not None and not verify_owned(raw):
+        die("A legacy or external LaunchAgent exists. Run --migrate to adopt it; it will not be overwritten automatically.")
+    oldcfg=settings() if CONFIG.exists() else None
+    active=loaded()
+    if active and oldcfg is None: die("Service is active without a managed configuration.")
+    if active and oldcfg: ensure_idle(oldcfg)
+    data=plist_data(cfg,binary or brew_binary())
+    if active: unload()
+    try:
+        LOGS.mkdir(parents=True,exist_ok=True)
+        if not port_free(cfg["port"]) and (active or initial or restore_running):
+            die("Selected port is occupied by another process.")
+        atomic_bytes(PLIST,data,0o644)
+        atomic_json(CONFIG,cfg)
+        if active or initial or restore_running:
+            launch(enable=initial or bool(restore_running))
+            wait_health(cfg)
+            smoke_generation(cfg)
+    except (Error,OSError,KeyboardInterrupt) as exc:
+        with contextlib.suppress(Error): unload()
+        if raw is not None: atomic_bytes(PLIST,raw,0o644)
+        else: PLIST.unlink(missing_ok=True)
+        if oldcfg is not None: atomic_json(CONFIG,oldcfg)
+        else: CONFIG.unlink(missing_ok=True)
+        if active:
+            try: launch(); wait_health(oldcfg)
+            except (Error,OSError) as recovery: message(f"Rollback startup could not be verified: {recovery}")
+        die(f"Change failed; prior configuration restored: {exc}")
+    if oldcfg is not None and raw is not None:
+        previous_binary=plistlib.loads(raw)["ProgramArguments"][0]
+        atomic_json(PREVIOUS,{"config":oldcfg,"binary":str(Path(previous_binary).resolve())})
+    message("Configuration saved.")
+
+
+def check_manager_destination():
+    if DEST.is_symlink(): die("Refusing symbolic-link manager.")
+    if DEST.exists() and b"llama.cpp service manager" not in DEST.read_bytes()[:500]:
+        die("Different command already exists at "+str(DEST))
+
+
+def copy_manager():
+    check_manager_destination()
+    source=Path(__file__).resolve()
+    atomic_bytes(DEST,source.read_bytes(),0o755)
+
+
+def confirm(prompt):
+    return input(prompt+" [y/N] ").strip().lower() in ("y","yes","e","evet")
+
+
+def model_listing():
+    index=installed_index()
+    records=[]
+    for name,identifier in PRESETS.items():
+        records.append(dict(name=name,id=identifier,downloaded=identifier in index))
+    for identifier,info in index.items():
+        if identifier not in PRESETS.values():
+            records.append(dict(name="Custom",id=identifier,downloaded=True))
+    return records
+
+
+def remove_model(identifier):
+    identifier=safe_model_id(identifier)
+    if CONFIG.exists() and settings()["model"]==identifier:
+        die("Cannot delete the active model. Select another first.")
+    if PREVIOUS.exists() and read_json(PREVIOUS)["config"]["model"]==identifier:
+        die("Model is retained for rollback. Apply another configuration first.")
+    index=installed_index()
+    path=model_path(identifier,index)
+    if not confirm(f"Remove {identifier} and its managed cache entry?"): return
+    del index[identifier]
+    # Index is committed first; shared identical files remain intact.
+    atomic_json(INDEX,index)
+    if not any(x["sha256"]==path.stem for x in index.values()):
+        path.unlink()
+    message("Model removed.")
+
+
+def memory_rss():
+    p=run("launchctl","print",TARGET,check=False)
+    pid=re.search(r"^\s*pid\s*=\s*(\d+)",p.stdout,re.M)
+    if pid:
+        value=run("ps","-p",pid.group(1),"-o","rss=",check=False).stdout.strip()
+        if value.isdigit(): return int(value)/1024 # KiB -> MiB
+    return None
+
+
+def result_status():
+    cfg=settings(); online=loaded(); healthy=api_health(cfg) if online else False
+    out=dict(version=VERSION,model=cfg["model"],alias=cfg["alias"],context=cfg["context"],
+             service_loaded=online,healthy=healthy,api=f"http://127.0.0.1:{cfg['port']}/v1",
+             process_rss_mib=memory_rss() if online else None)
+    try:
+        executable=plistlib.loads(old_plist())["ProgramArguments"][0]
+        out["llama_cpp_version"]=brew_version(executable)
+    except (Error,TypeError,ValueError,KeyError): out["llama_cpp_version"]=None
+    if healthy:
+        try: out["sleeping"]=api(cfg,"/props").get("sleeping")
+        except (OSError,ValueError): pass
+    return out
+
+
+def test_model(prompt_n,gen_n,compare=False):
+    cfg=settings()
+    if not loaded() or not api_health(cfg): die("Service not ready. Run --start.")
+    if prompt_n+gen_n+16>cfg["context"]: die("Test input + output would exceed context.")
+    ensure_idle(cfg)
+    # Wake sleeping service first. Clear caching for the timed run.
+    api(cfg,"/completion",{"prompt":"Warmup","n_predict":1,"cache_prompt":False},timeout=120)
+    tokens=api(cfg,"/tokenize",{"content":"The quick brown fox jumps over the lazy dog. "+("Each new test line verifies local inference. "* (prompt_n+20))})["tokens"][:prompt_n]
+    if len(tokens)!=prompt_n: die("Could not construct the requested prompt length.")
+    ensure_idle(cfg)
+    response=api(cfg,"/completion",{"prompt":tokens,"n_predict":gen_n,"ignore_eos":True,"temperature":0,"cache_prompt":False},timeout=600)
+    t=response.get("timings",{})
+    names=("prompt_n","predicted_n","prompt_per_second","predicted_per_second","prompt_ms","predicted_ms")
+    if not all(isinstance(t.get(k),(int,float)) for k in names): die("Server returned no complete timings.")
+    if t.get("cache_n",0)!=0 or t["prompt_n"]!=prompt_n or t["predicted_n"]!=gen_n:
+        die("Benchmark was cached or truncated; no comparable record was saved.")
+    record=dict(timestamp=dt.datetime.now(dt.timezone.utc).isoformat(), model=cfg["model"],
+                model_sha256=installed_index()[cfg["model"]]["sha256"],
+                config=cfg.copy(),build=result_status()["llama_cpp_version"],
+                prompt_requested=prompt_n,generated_requested=gen_n,timings=t,
+                process_rss_mib=memory_rss())
+    if HISTORY.is_symlink(): die("Refusing symbolic-link benchmark history.")
+    prior=None
+    if compare and HISTORY.exists():
+        for line in reversed(HISTORY.read_text().splitlines()):
+            try: old=json.loads(line)
+            except ValueError: continue
+            if all(old.get(k)==record[k] for k in ("model_sha256","config","prompt_requested","generated_requested")):
+                prior=old; break
+    with HISTORY.open("a") as h: h.write(json.dumps(record)+"\n")
+    if compare:
+        record["comparison"]=None
+        if prior:
+            record["comparison"]={"previous_timestamp":prior["timestamp"],"previous_build":prior.get("build")}
+            for key in ("prompt_per_second","predicted_per_second"):
+                n=prior["timings"].get(key,0)
+                record["comparison"][key+"_percent"]=(t[key]/n-1)*100 if n>0 else None
+    return record
+
+
+def migrate():
+    raw=old_plist()
+    if raw is None or verify_owned(raw): die("No legacy service to migrate.")
+    d=plistlib.loads(raw); args=d.get("ProgramArguments",[])
+    allowed={"-hf","--hf-repo","--alias","-ngl","-c","-t","-b","-ub","-np","--host","--port"}
+    if len(args)<3 or (len(args)-1)%2 or any(k not in allowed for k in args[1::2]):
+        die("Legacy service has unsupported/custom flags; kept unchanged.")
+    opts=dict(zip(args[1::2],args[2::2]))
+    if d.get("Label")!=LABEL or opts.get("--host","127.0.0.1")!="127.0.0.1" or opts.get("-np","1")!="1":
+        die("Legacy service settings are outside migration scope.")
+    cfg=DEFAULT.copy(); cfg["model"]=safe_model_id(opts.get("-hf") or opts.get("--hf-repo",""))
+    cfg["alias"]=opts.get("--alias","local-model")
+    for flag,key in (("-ngl","gpu_layers"),("-c","context"),("-t","threads"),("-b","batch"),("-ub","ubatch"),("--port","port")):
+        if flag in opts: cfg[key]=int(opts[flag])
+    validate(cfg)
+    check_manager_destination()
+    if not confirm("Adopt the legacy service? Its original plist and shared model cache will be kept."): return
+    download_model(cfg["model"]); data=plist_data(cfg,brew_binary())
+    active=loaded(); oldcfg=DEFAULT.copy(); oldcfg["port"]=cfg["port"]
+    if active: ensure_idle(oldcfg)
+    atomic_bytes(ROOT/"legacy.plist",raw)
+    if active: unload()
+    LOGS.mkdir(parents=True,exist_ok=True)
+    try:
+        if active and not port_free(cfg["port"]): die("Port occupied.")
+        atomic_bytes(PLIST,data,0o644); atomic_json(CONFIG,cfg)
+        if active: launch(); wait_health(cfg); smoke_generation(cfg)
+    except (Error,OSError,KeyboardInterrupt) as exc:
+        with contextlib.suppress(Error): unload()
+        atomic_bytes(PLIST,raw,0o644); CONFIG.unlink(missing_ok=True)
+        if active:
+            with contextlib.suppress(Error,OSError): launch()
+        die("Migration failed; original restored: "+str(exc))
+    copy_manager(); message("Migration complete. Original plist kept in project directory.")
+
+
+def uninstall():
+    raw=old_plist()
+    if raw is not None and not verify_owned(raw): die("Unmanaged LaunchAgent; not removed.")
+    if DEST.is_symlink() or ROOT.is_symlink(): die("Refusing symbolic link.")
+    if DEST.exists() and b"llama.cpp service manager" not in DEST.read_bytes()[:500]: die("Unmanaged executable; not removed.")
+    print("Remove only managed project files:",ROOT,PLIST,DEST,sep="\n")
+    print("Shared Homebrew packages and shared Hugging Face caches are preserved.")
+    if not confirm("Uninstall?"): return
+    if raw:
+        run("launchctl","disable",TARGET); unload(); PLIST.unlink()
+    DEST.unlink(missing_ok=True)
+    if ROOT.exists(): shutil.rmtree(ROOT)
+    message("Removed managed service, models, settings, and logs.")
+
+
+def out(value,args):
+    if getattr(args,"json",False):
+        print(json.dumps(value,indent=2,ensure_ascii=False))
+    elif isinstance(value,list):
+        for item in value:
+            if isinstance(item,dict) and "id" in item:
+                print(f"{'[installed]' if item.get('downloaded') else '[available]'} {item['name']}: {item['id']}")
+            else: print(json.dumps(item,ensure_ascii=False))
+    elif isinstance(value,dict):
+        for key,item in value.items():
+            if isinstance(item,(dict,list)): item=json.dumps(item,ensure_ascii=False)
+            print(f"{key.replace('_',' ').capitalize():<24}: {item}")
+    else: print(value)
+
+
+def parser():
+    p=argparse.ArgumentParser(prog="llama-service",description="Manage local llama.cpp on Apple Silicon.")
+    g=p.add_mutually_exclusive_group(required=True)
+    for name,help_ in {"install":"Install package, model and LaunchAgent","set-model":"Select or switch model",
+         "download-model":"Download without switching","remove-model":"Remove inactive model with confirmation"}.items():
+        g.add_argument("--"+name,nargs="?",const="",metavar="OWNER/REPO:QUANT",help=help_)
+    for name,help_ in {
+        "uninstall":"Remove managed files with confirmation","check":"Check Homebrew's available llama.cpp version",
+        "update":"Upgrade only llama.cpp","test":"Measure real server throughput and RSS",
+        "status":"Current model, context, version, service and API health","list-model":"List presets and installed models",
+        "start":"Enable and start service","stop":"Stop and disable login startup","restart":"Restart service",
+        "logs":"Show recent logs","doctor":"Check platform, package, model and service","config":"Print configuration",
+        "rollback":"Restore previous validated settings and available binary","enable":"Enable and start automatically",
+        "disable":"Stop and disable startup","version":"Show manager and server versions","disk-usage":"Show managed model sizes",
+        "migrate":"Adopt compatible legacy service after confirmation","self-update":"Update manager (available after verified release publication)"
+    }.items():
+        aliases=["--"+name]+(["--list-models"] if name=="list-model" else [])
+        g.add_argument(*aliases,action="store_true",help=help_)
+    g.add_argument("--set-context",type=int,metavar="TOKENS")
+    g.add_argument("--set-params",nargs="+",metavar="KEY=VALUE")
+    g.add_argument("--set-profile",choices=PROFILES)
+    g.add_argument("--idle-timeout",type=int,metavar="SECONDS")
+    g.add_argument("--export-config",type=Path,metavar="FILE")
+    g.add_argument("--import-config",type=Path,metavar="FILE")
+    p.add_argument("--compare",action="store_true",help="Compare --test to the latest matching actual benchmark.")
+    p.add_argument("--prompt",type=int,default=1024,help="Benchmark input tokens (default: 1024).")
+    p.add_argument("--generate",type=int,default=64,help="Benchmark output tokens (default: 64).")
+    p.add_argument("--json",action="store_true",help="Print structured output (status, test, list, check, config, disk-usage).")
+    p.add_argument("--dry-run",action="store_true",help="Show requested mutation without writing, downloading or restarting.")
+    return p
+
+
+def main(argv=None):
+    raw=list(sys.argv[1:] if argv is None else argv)
+    aliases={"install":"--install","model":"--set-model","models":"--list-model","start":"--start","stop":"--stop",
+             "restart":"--restart","status":"--status","logs":"--logs","update":"--update","uninstall":"--uninstall","help":"--help"}
+    if raw and raw[0] in aliases: raw[0]=aliases[raw[0]]
+    if not raw: raw=["--help"]
+    a=parser().parse_args(raw)
+    if a.version:
+        print("llama-service "+VERSION)
+        try: print(brew_version())
+        except Error: print("llama.cpp not installed or not accessible.")
+        return 0
+    if not a.dry_run: guard()
+    if a.compare and not a.test: die("--compare requires --test.")
+    if not 1<=a.prompt<=32768 or not 1<=a.generate<=4096: die("Invalid benchmark token counts.")
+    if a.dry_run:
+        changes={
+            "--install":f"Install llama.cpp if absent, download selected model, write {CONFIG} and {PLIST}, enable and start service.",
+            "--uninstall":f"After confirmation, unload the managed agent and remove {ROOT}, {PLIST}, {DEST}. Preserve shared caches and Homebrew.",
+            "--update":"Check Homebrew metadata, upgrade only llama.cpp, retain old keg and restore active state.",
+            "--set-model":"Download/verify selected GGUF, preserve old model and settings, restart only if loaded.",
+            "--download-model":"Download and verify chosen GGUF without switching service.",
+            "--remove-model":"After confirmation remove only an inactive managed model; protect active and rollback models.",
+            "--rollback":"Restore previous saved configuration and retained executable.",
+            "--test":"Run synthetic prompt and generation benchmark, append a measured record.",
+        }
+        op=raw[0] if raw else ""
+        out({"dry_run":True,"command":raw,"plan":changes.get(op,"Read/change the requested managed settings or service state; validate first."),"note":"No files, downloads or services changed."},a)
+        return 0
+    if a.status: out(result_status(),a); return 0
+    if a.config: out(settings(),a); return 0
+    if a.list_model: out(model_listing(),a); return 0
+    if a.disk_usage:
+        index=installed_index()
+        sizes=[{"model":k,"bytes":v["size"],"sha256":v["sha256"]} for k,v in index.items()]
+        out({"models":sizes,"unique_model_bytes":sum({x["sha256"]:x["bytes"] for x in sizes}.values())},a); return 0
+    if a.logs:
+        for p in (LOGS/"server.log",LOGS/"error.log"):
+            if p.is_file():
+                print("\n--- "+p.name+" ---")
+                # Read at most the last 128 KiB to bound memory even for large logs.
+                with p.open("rb") as f:
+                    f.seek(max(0,p.stat().st_size-131072)); print("\n".join(f.read().decode(errors="replace").splitlines()[-60:]))
+        return 0
+    if a.check:
+        r=run(brew(),"outdated","--json=v2","llama.cpp")
+        out({"installed":brew_version(),"homebrew_outdated":json.loads(r.stdout),"note":"Uses current Homebrew metadata."},a); return 0
+    if a.doctor:
+        checks={"platform":platform.platform(),"brew":shutil.which("brew"),"owned_config":CONFIG.exists(),"owned_agent":False}
+        try:
+            raw=old_plist(); checks["owned_agent"]=bool(raw and verify_owned(raw))
+            if CONFIG.exists():
+                cfg=settings(); checks["model_file"]=str(model_path(cfg["model"]))
+                checks["status"]=result_status()
+            checks["hardware_memory_bytes"]=int(run("sysctl","-n","hw.memsize").stdout.strip())
+            if checks["brew"]:
+                devices=run(brew_binary(),"--list-devices",check=False)
+                checks["metal_devices"]=(devices.stdout+"\n"+devices.stderr).strip()
+        except (Error,OSError,ValueError) as exc: checks["error"]=str(exc)
+        out(checks,a); return 0
+    if a.self_update:
+        die("Self-update is disabled until a trusted public GitHub release and checksum are configured.")
+    # Serialize state-changing operations and benchmarks.
+    with lock():
+        if a.install is not None:
+            check_manager_destination()
+            if CONFIG.exists():
+                if a.install: die("Use --set-model for an existing installation.")
+                if not verify_owned(old_plist() or b""): die("The current LaunchAgent is not managed.")
+                copy_manager(); message("Manager replaced; existing service/settings remain unchanged."); return 0
+            if PLIST.exists(): die("Existing LaunchAgent preserved. Use --migrate.")
+            cfg=DEFAULT.copy(); cfg["model"]=choose_model(a.install or (DEFAULT["model"] if not sys.stdin.isatty() else None))
+            if not run(brew(),"list","--versions","llama.cpp",check=False).stdout.strip():
+                run(brew(),"install","llama.cpp",capture=False)
+            download_model(cfg["model"]); apply_config(cfg,initial=True); copy_manager()
+            message("Installed. API: http://127.0.0.1:8080/v1; command: "+str(DEST))
+        elif a.migrate: migrate()
+        elif a.uninstall: uninstall()
+        elif a.download_model is not None: download_model(choose_model(a.download_model))
+        elif a.remove_model is not None: remove_model(choose_model(a.remove_model))
+        elif a.set_model is not None:
+            cfg=settings(); cfg["model"]=choose_model(a.set_model)
+            download_model(cfg["model"]); apply_config(cfg)
+        elif a.import_config:
+            cfg=validate(read_json(a.import_config)); download_model(cfg["model"]); apply_config(cfg)
+        elif a.export_config:
+            if a.export_config.exists(): die("Destination exists; choose a new filename.")
+            atomic_json(a.export_config,settings()); message("Exported.")
+        elif a.set_context is not None or a.set_params or a.set_profile or a.idle_timeout is not None:
+            cfg=settings()
+            if a.set_context is not None: cfg["context"]=a.set_context
+            if a.set_profile: cfg.update(PROFILES[a.set_profile])
+            if a.idle_timeout is not None: cfg["idle_seconds"]=a.idle_timeout
+            for pair in a.set_params or []:
+                k,sep,v=pair.partition("=")
+                if not sep or k not in PARAMETERS: die("Unknown/invalid parameter: "+k)
+                cfg[k]=int(v) if type(DEFAULT[k]) is int else v
+            if cfg["context"]>8192: message("Warning: long contexts may cause memory pressure on an 8GB Mac.")
+            apply_config(cfg)
+        elif a.rollback:
+            prev=read_json(PREVIOUS); cfg=validate(prev["config"])
+            binary=Path(prev["binary"])
+            if not binary.is_file(): die("Previous Homebrew binary no longer exists. Restore model settings manually.")
+            # Only permit the retained brew executable, not arbitrary executable paths.
+            brew_cellar=Path(run(brew(),"--cellar","llama.cpp").stdout.strip()).resolve()
+            if not str(binary.resolve()).startswith(str(brew_cellar)+os.sep) or binary.name!="llama-server":
+                die("Previous executable is outside the llama.cpp Homebrew Cellar.")
+            apply_config(cfg,binary)
+        elif a.start or a.enable or a.restart or a.stop or a.disable:
+            cfg=settings()
+            if not verify_owned(old_plist() or b""): die("Unmanaged LaunchAgent.")
+            if a.stop or a.disable: run("launchctl","disable",TARGET); unload()
+            else:
+                if a.restart and loaded(): ensure_idle(cfg); unload()
+                if not loaded() and not port_free(cfg["port"]): die("Port occupied.")
+                launch(enable=True); wait_health(cfg); smoke_generation(cfg)
+            message("Service stopped and login startup disabled." if a.stop or a.disable else "Service healthy.")
+        elif a.update:
+            cfg=settings()
+            if not verify_owned(old_plist() or b""): die("Unmanaged LaunchAgent.")
+            # Retain the old keg; on failure restore the original executable path.
+            old=Path(plistlib.loads(old_plist())["ProgramArguments"][0]).resolve()
+            prior=old_plist(); active=loaded()
+            if active: ensure_idle(cfg); unload()
+            try:
+                env=os.environ.copy(); env["HOMEBREW_NO_INSTALL_CLEANUP"]="1"
+                run(brew(),"update",capture=False,env=env)
+                run(brew(),"upgrade","llama.cpp",capture=False,env=env)
+                new_binary=brew_binary()
+                brew_version(new_binary)
+                device_check=run(new_binary,"--list-devices",check=False)
+                if device_check.returncode!=0 or "metal" not in (device_check.stdout+device_check.stderr).lower():
+                    die("Updated build did not report a Metal device.")
+                apply_config(cfg,binary=new_binary,restore_running=active)
+                if not active: message("Stopped service preserved; runtime health will be checked on next start.")
+                if old.is_file(): atomic_json(PREVIOUS,{"config":cfg,"binary":str(old)})
+            except (Error,OSError,KeyboardInterrupt) as exc:
+                with contextlib.suppress(Error): unload()
+                restored=plistlib.loads(prior)
+                if old.is_file(): restored["ProgramArguments"][0]=str(old)
+                atomic_bytes(PLIST,plistlib.dumps(restored),0o644)
+                if active:
+                    try: launch(); wait_health(cfg)
+                    except (Error,OSError) as failure: message("Rollback startup could not be verified: "+str(failure))
+                die("Update failed; previous service configuration restored: "+str(exc))
+        elif a.test:
+            r=test_model(a.prompt,a.generate,a.compare)
+            if a.json: out(r,a)
+            else:
+                t=r["timings"]
+                print("========== LLAMA.CPP PERFORMANCE TEST ==========")
+                print(f"Model: {r['model']}\nBuild: {r['build']}")
+                print(f"Prompt: {t['prompt_n']} tokens | {t['prompt_per_second']:.2f} t/s | {t['prompt_ms']/1000:.2f} s")
+                print(f"Output: {t['predicted_n']} tokens | {t['predicted_per_second']:.2f} t/s | {t['predicted_ms']/1000:.2f} s")
+                print(f"Total timed inference: {(t['prompt_ms']+t['predicted_ms'])/1000:.2f} s")
+                print(f"Post-test server RSS (MiB): {r['process_rss_mib']}")
+                if a.compare: out(r.get("comparison") or "No matching benchmark yet.",a)
+    return 0
+
+
+if __name__=="__main__":
+    try:
+        sys.exit(main())
+    except (Error, OSError, ValueError, EOFError, KeyboardInterrupt) as exc:
+        message("Error: "+str(exc)); sys.exit(1)
