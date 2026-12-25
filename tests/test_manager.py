@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import plistlib
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -165,12 +166,12 @@ class ManagerTests(unittest.TestCase):
         self.assertFalse(self.active)
         self.assertFalse(self.disabled)
         self.assertTrue(m.PLIST.exists())
-        self.cli("--set-context","8192")
+        self.cli("--set-params","context=8192")
         self.assertFalse(self.active)
         self.assertEqual(m.settings()["context"],8192)
         self.cli("--set-profile","fast")
         self.assertEqual(m.settings()["context"],2048)
-        self.cli("--idle-timeout","-1")
+        self.cli("--set-params","idle_seconds=-1")
         self.assertNotIn("--sleep-idle-seconds",plistlib.loads(m.PLIST.read_bytes())["ProgramArguments"])
         self.cli("--start")
         self.assertTrue(self.active)
@@ -180,9 +181,9 @@ class ManagerTests(unittest.TestCase):
     def test_invalid_and_dry_run(self):
         self.install()
         original=m.CONFIG.read_bytes()
-        self.cli("--set-context","99999",error="Invalid context")
+        self.cli("--set-params","context=99999",error="Invalid context")
         self.cli("--set-model","https://example.com:Q4_K_M",error="Use OWNER")
-        result=json.loads(self.cli("--set-context","8192","--dry-run","--json"))
+        result=json.loads(self.cli("--set-params","context=8192","--dry-run","--json"))
         self.assertTrue(result["dry_run"])
         self.assertEqual(original,m.CONFIG.read_bytes())
         self.cli("--set-params","ubatch=512","batch=128",error="ubatch")
@@ -231,7 +232,7 @@ class ManagerTests(unittest.TestCase):
         self.install()
         dest=self.root/"settings.json"
         self.cli("--export-config",str(dest))
-        self.cli("--set-context","8192")
+        self.cli("--set-params","context=8192")
         self.cli("--import-config",str(dest))
         self.assertEqual(m.settings()["context"],4096)
         self.cli("--export-config",str(dest),error="Destination exists")
@@ -305,7 +306,7 @@ class ManagerTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd,0,"no sleep option","")
             return old_run(*cmd,**kw)
         with patch.object(m,"run",run):
-            self.cli("--set-context","8192",error="lacks idle sleep")
+            self.cli("--set-params","context=8192",error="lacks idle sleep")
             self.assertEqual(m.CONFIG.read_bytes(),old)
             self.assertTrue(self.active)
 
@@ -361,7 +362,7 @@ class ManagerTests(unittest.TestCase):
         self.cli("--set-model",second); self.assertTrue(self.active)
         self.assertFalse(m.PLIST.exists())
         self.fail_reload=True
-        self.cli("--set-context","8192",error="prior configuration restored")
+        self.cli("--set-params","context=8192",error="prior configuration restored")
         self.assertFalse(m.PLIST.exists()); self.assertTrue(self.active)
         self.cli("--update")
         self.assertTrue(self.active); self.assertFalse(m.PLIST.exists())
@@ -492,13 +493,13 @@ class ManagerTests(unittest.TestCase):
         m.HISTORY.write_text("not JSON\n"+json.dumps(first)+"\n")
         second=json.loads(self.cli("--test","--json"))
         self.assertIsNone(second["comparison"])
-        third=json.loads(self.cli("--test","--compare","--json"))
+        third=json.loads(self.cli("--test","--json"))
         self.assertEqual(third["comparison"]["predicted_per_second_percent"],0)
 
     def test_self_update_atomically_replaces_only_installed_manager(self):
         self.install()
         current=m.DEST.read_bytes()
-        raw=current.replace(b'VERSION = "0.2.0"',b'VERSION = "0.2.1"')
+        raw=current.replace(b'VERSION = "0.3.0"',b'VERSION = "0.3.1"')
         # Even malicious top-level code must never run as part of syntax check.
         raw+=b'\nraise RuntimeError("do not execute during update")\n'
         digest=hashlib.sha1(f"blob {len(raw)}\0".encode()+raw).hexdigest()
@@ -530,7 +531,7 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual(m.DEST.read_bytes(),current)
         attempt(current,"SHA/size mismatch","0"*40)
         attempt(current+b"\nINVALID SYNTAX!","Invalid manager source")
-        attempt(current.replace(b'VERSION = "0.2.0"',b'VERSION = "0.1.0"'),"downgrade")
+        attempt(current.replace(b'VERSION = "0.3.0"',b'VERSION = "0.2.0"'),"downgrade")
         m.DEST.write_text("#!/bin/sh\necho external")
         self.cli("--self-update",error="Unrecognized manager source")
         self.assertEqual(m.DEST.read_text(),"#!/bin/sh\necho external")
@@ -540,6 +541,69 @@ class ManagerTests(unittest.TestCase):
         m.DEST.unlink(); m.DEST.symlink_to(self.binary)
         self.cli("--self-update",error="Recognized installed manager")
         self.assertEqual(self.binary.read_text(),"fake executable")
+
+    def test_only_canonical_commands_and_grouped_help(self):
+        # Run real CLI entry point, not a mocked service.
+        help_result=subprocess.run([sys.executable,str(SOURCE),"--help"],capture_output=True,text=True)
+        self.assertEqual(help_result.returncode,0)
+        self.assertIn("usage: llama-service COMMAND [OPTIONS]",help_result.stdout)
+        for title in ("Installation","Service","Models","Parameters / configuration","Maintenance / diagnostics","Options"):
+            self.assertIn(title+":",help_result.stdout)
+        for flag in ("--compare","--list-models","--set-context","--idle-timeout","--disk-usage"):
+            self.assertNotIn(flag,help_result.stdout)
+        for args in (["--test","--compare"],["--list-models"],["--set-context","8192"],
+                     ["--idle-timeout","300"],["--disk-usage"],["--list-mod"],["-h"],
+                     ["install"],["model"],["models"],["start"],["stop"],["enable"],["disable"],
+                     ["restart"],["status"],["logs"],["update"],["uninstall"],["help"],
+                     ["--start","--stop"],[]):
+            with self.subTest(args=args):
+                run=subprocess.run([sys.executable,str(SOURCE),*args,"--dry-run"],capture_output=True,text=True)
+                self.assertEqual(run.returncode,2,run.stdout+run.stderr)
+        self.assertFalse(m.ROOT.exists())
+
+    def test_merged_list_models_verified_managed_storage(self):
+        self.install()
+        default=m.DEFAULT["model"]
+        original=m.installed_index()[default]
+        duplicate="someone/duplicate-GGUF:Q4_K_M"
+        missing=m.PRESETS["Granite 4.2 3B"]
+        wrong_size=m.PRESETS["Qwen3.5 2B"]
+        invalid_header=m.PRESETS["MiniCPM5 2B"]
+        for ident in (missing,wrong_size,invalid_header):
+            self.fake_download(ident)
+        m.model_path(missing).unlink()
+        bad=m.model_path(wrong_size); bad.write_bytes(bad.read_bytes()+b"x")
+        bad=m.model_path(invalid_header); bad.write_bytes(b"XXXX"+bad.read_bytes()[4:])
+        index=m.installed_index(); index[duplicate]=original.copy(); m.atomic_json(m.INDEX,index)
+        # List does not rehash multi-GB models and does not trust missing/invalid file metadata alone.
+        with patch.object(m.hashlib,"sha256",side_effect=AssertionError("Listing should not hash files")):
+            result=json.loads(self.cli("--list-model","--json"))
+        self.assertEqual(set(result),{"models","unique_model_bytes"})
+        records={x["id"]:x for x in result["models"]}
+        for ident in (default,duplicate):
+            item=records[ident]
+            self.assertTrue(item["downloaded"])
+            self.assertEqual(item["bytes"],original["size"])
+            self.assertEqual(item["sha256"],original["sha256"])
+        for ident in (missing,wrong_size,invalid_header,m.PRESETS["Qwen2.5-Coder 1.5B"]):
+            self.assertFalse(records[ident]["downloaded"])
+            self.assertEqual(records[ident]["bytes"],0)
+            self.assertIsNone(records[ident]["sha256"])
+        self.assertEqual(result["unique_model_bytes"],original["size"])
+        self.assertIn("Total unique managed model storage:",self.cli("--list-model"))
+
+    def test_set_params_context_and_idle_replaces_removed_commands(self):
+        self.install()
+        self.cli("--set-params","context=8192","idle_seconds=20")
+        self.assertEqual(m.settings()["context"],8192)
+        self.assertEqual(m.settings()["idle_seconds"],20)
+        args=plistlib.loads(m.PLIST.read_bytes())["ProgramArguments"]
+        self.assertEqual(args[args.index("--sleep-idle-seconds")+1],"20")
+        self.cli("--set-params","idle_seconds=0",error="idle_seconds")
+        self.assertEqual(m.settings()["idle_seconds"],20)
+        self.cli("--set-params","idle_seconds=-1")
+        self.assertEqual(m.settings()["idle_seconds"],-1)
+        self.assertNotIn("--sleep-idle-seconds",plistlib.loads(m.PLIST.read_bytes())["ProgramArguments"])
 
     def test_hf_resolver_exact_quant(self):
         listing={"sha":"a"*40,"siblings":[{"rfilename":"Model-Q4_K_M.gguf","lfs":{"size":10,"sha256":"b"*64}},{"rfilename":"Model-Q8_0.gguf","lfs":{"size":10,"sha256":"c"*64}}]}

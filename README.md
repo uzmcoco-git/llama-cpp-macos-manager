@@ -1,6 +1,6 @@
 # llama.cpp macOS Manager
 
-**English** | [Türkçe](README.tr.md) · **v0.2.0 · pre-release candidate · hardware testing pending**
+**English** | [Türkçe](README.tr.md) · **v0.3.0 · pre-release candidate · hardware testing pending**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE) [![Tests](https://github.com/uzmcoco-git/llama-cpp-macos-manager/actions/workflows/tests.yml/badge.svg)](https://github.com/uzmcoco-git/llama-cpp-macos-manager/actions/workflows/tests.yml) [![Release](https://img.shields.io/github/v/release/uzmcoco-git/llama-cpp-macos-manager?include_prereleases)](https://github.com/uzmcoco-git/llama-cpp-macos-manager/releases)
 
@@ -49,8 +49,8 @@ Add the export line to `~/.zshrc` if desired, or use `~/.local/bin/llama-service
 | `--check` | Check available llama.cpp update using current Homebrew metadata. |
 | `--update` | Update Homebrew metadata and upgrade only the llama.cpp formula; keep the previous keg where Homebrew permits. |
 | `--status [--json]` | Model, context, service, API health, sleep state, version and server RSS. |
-| `--test [--compare] [--json]` | Real inference performance test; automatically compares the latest matching recorded benchmark; `--compare` remains compatible. |
-| `--list-model` / `--list-models` | Presets and managed downloaded models. |
+| `--test [--json]` | Real inference performance test; automatically compares the latest matching recorded benchmark. |
+| `--list-model [--json]` | Presets, downloaded models, size, recorded SHA-256, and total unique managed storage. |
 | `--set-model [MODEL]` | Select/download a model and change only active model selection. Other models remain. |
 | `--download-model [MODEL]` | Download without switching or restarting. |
 | `--remove-model [MODEL]` | Confirm removal of inactive managed model, protecting active/rollback models. |
@@ -61,19 +61,16 @@ Add the export line to `~/.zshrc` if desired, or use `~/.local/bin/llama-service
 | `--doctor` | Diagnostic checks for platform, package, model, Metal devices and service. |
 | `--config [--json]` | Show complete configuration. |
 | `--get-params [--json]` | Show editable runtime parameters. |
-| `--set-context TOKENS` | Set context length. |
 | `--set-params KEY=VALUE ...` | Validated GPU layers, threads, batch, micro-batch, cache, attention, idle or port settings. |
 | `--reset-params` | Restore default inference tunables; preserve model, alias and port. |
 | `--set-profile fast\|balanced\|long` | Initial 2K/4K/8K profiles. Hardware validation pending. |
-| `--idle-timeout SECONDS` | Enable idle memory unloading (default 300; -1 disables). Requires recent llama.cpp. |
-| `--disk-usage [--json]` | Managed model sizes and unique model bytes. |
 | `--export-config FILE`, `--import-config FILE` | Export/import validated settings without transferring weights. |
 | `--rollback` | Restore previous settings and binary if that Homebrew keg remains available. |
 | `--dry-run` | Preview a requested operation without writing, downloading or starting a process. |
 | `--self-update` | Verify pinned GitHub source and ask before replacing only the installed manager. |
 | `--migrate` | Explicitly adopt a compatible older LaunchAgent. |
 
-Legacy commands such as `llama-service model`, `start`, `stop`, and `update` are also accepted.
+From v0.3.0, use one documented long-form command (beginning with `--`) at a time. Previous CLI aliases and separate context/idle/storage switches have been removed. Use `--help` for the grouped command list.
 
 ## Configuration
 
@@ -81,10 +78,13 @@ The default is Phi-4 Mini Instruct Q4_K_M. Presets also include MiniCPM5 2B, Qwe
 
 ```sh
 llama-service --list-model
+llama-service --list-model --json
 llama-service --set-model
 llama-service --download-model openbmb/MiniCPM5-2B-GGUF:Q4_K_M
 llama-service --set-model openbmb/MiniCPM5-2B-GGUF:Q4_K_M
 ```
+
+Model listing includes actual managed file sizes with the SHA-256 recorded and verified at download. It checks the current cache file/header/size without rehashing the entire GGUF; missing or invalid files are marked not downloaded and excluded from the total. Shared SHA-256 weights count only once. Full SHA-256 verification is performed before benchmarking. JSON output is `{"models":[...],"unique_model_bytes":N}`.
 
 The API alias stays `local-model` on new installations; migration keeps the old alias. Models are downloaded by exact quantization suffix from a pinned commit, checksummed before use, and kept in a project-specific directory. Private/gated, sharded and ambiguous GGUF files are not supported in this release. Some published models require substantial memory for weights plus KV cache; not all models will fit every Mac.
 
@@ -118,6 +118,8 @@ llama-service --set-params context=4096 threads=4 batch=256 ubatch=128
 llama-service --reset-params
 ```
 
+Set `idle_seconds=-1` to disable idle sleep, or choose a positive number of seconds. Context length is adjusted with `--set-params context=N`.
+
 Editable keys: `context`, `gpu_layers`, `threads`, `batch`, `ubatch`, `cache_k`, `cache_v`, `flash_attn`, `idle_seconds`, `port`. Reset restores 4K context, 99 GPU layers, 4 threads, 256/128 batch sizes, q8_0 caches, flash attention on and 300-second idle sleep; model, API alias and port are kept. Running, idle services are health-checked and rolled back on failure. Stopped servers remain stopped.
 
 ### Update the manager itself
@@ -126,16 +128,16 @@ Editable keys: `context`, `gpu_layers`, `threads`, `batch`, `ubatch`, `cache_k`,
 llama-service --self-update
 ```
 
-The fixed official repository's GitHub HTTPS API resolves main once and returns the exact file at that commit. The Git blob SHA-1, size and Python syntax are checked. Downgrades, foreign files and symbolic links are refused. The source is shown and confirmation is required before atomically replacing the installed manager; downloaded Python is not executed. This is consistency with GitHub metadata, not an independent signature or source audit. Homebrew, services, models and settings are untouched. To first migrate from v0.1.0 (where self-update was disabled), download the v0.2.0 package once published and run `python3 ./llama-service --install`; the existing managed install is refreshed without restarting.
+The fixed official repository's GitHub HTTPS API resolves main once and returns the exact file at that commit. The Git blob SHA-1, size and Python syntax are checked. Downgrades, foreign files and symbolic links are refused. The source is shown and confirmation is required before atomically replacing the installed manager; downloaded Python is not executed. This is consistency with GitHub metadata, not an independent signature or source audit. Homebrew, services, models and settings are untouched. To first migrate from v0.1.0 (where self-update was disabled), download the current released package and run `python3 ./llama-service --install`; the existing managed install is refreshed without restarting.
 
 ## Performance
 
 ```sh
 llama-service --set-profile balanced
 llama-service --test
-llama-service --test --compare --json
+llama-service --test --json
 llama-service --test --prompt 2048 --generate 64
-llama-service --idle-timeout 300
+llama-service --set-params idle_seconds=300
 llama-service --set-params threads=4 batch=256 ubatch=128
 ```
 
@@ -186,7 +188,7 @@ python3 ./llama-service --help
 python3 ./llama-service --install --dry-run --json
 ```
 
-See [TESTING.md](TESTING.md) for an actual Mac test checklist before release. The public v0.1.0 pre-release is available; v0.2.0 is a candidate awaiting publication approval and Mac hardware tests.
+See [TESTING.md](TESTING.md) for an actual Mac test checklist before release. The public v0.1.0 and v0.2.0 pre-releases are available; v0.3.0 is a candidate awaiting publication approval and Mac hardware tests.
 
 See [TEST_RESULTS.md](TEST_RESULTS.md) for the automated and hardware validation status.
 

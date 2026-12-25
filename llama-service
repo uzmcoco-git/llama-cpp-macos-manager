@@ -24,7 +24,7 @@ import time
 import urllib.parse
 import urllib.request
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 REPO = "uzmcoco-git/llama-cpp-macos-manager"
 LABEL = "local.llama-server"
 HOME = Path.home()
@@ -334,7 +334,7 @@ def plist_args(cfg,binary):
     if cfg["idle_seconds"]!=-1:
         result=run(binary,"--help"); helptext=result.stdout+result.stderr
         if "--sleep-idle-seconds" not in helptext:
-            die("This llama.cpp build lacks idle sleep; use --idle-timeout -1 or update.")
+            die("This llama.cpp build lacks idle sleep; use --set-params idle_seconds=-1 or --update.")
         flags += ["--sleep-idle-seconds",str(cfg["idle_seconds"])]
     return flags
 
@@ -655,13 +655,33 @@ def self_update():
 
 def model_listing():
     index=installed_index()
-    records=[]
-    for name,identifier in PRESETS.items():
-        records.append(dict(name=name,id=identifier,downloaded=identifier in index))
-    for identifier,info in index.items():
-        if identifier not in PRESETS.values():
-            records.append(dict(name="Custom",id=identifier,downloaded=True))
-    return records
+    entries=list(PRESETS.items())
+    entries.extend(("Custom",identifier) for identifier in index if identifier not in PRESETS.values())
+    records=[]; unique={}
+    for name,identifier in entries:
+        record=dict(name=name,id=identifier,downloaded=False,bytes=0,sha256=None)
+        if identifier in index:
+            try:
+                path=model_path(identifier,index)
+                size=path.stat().st_size
+                # The index SHA was verified at download; listing checks size/header,
+                # not the full multi-GB digest. Benchmarks rehash the selected model.
+                sha=index[identifier]["sha256"]
+                record.update(downloaded=True,bytes=size,sha256=sha)
+                unique[sha]=size
+            except (Error,OSError):
+                pass # Missing, incomplete or invalid managed file is not counted.
+        records.append(record)
+    return dict(models=records,unique_model_bytes=sum(unique.values()))
+
+
+def print_model_listing(value,args):
+    if args.json: out(value,args); return
+    for item in value["models"]:
+        details=f" | {item['bytes']/1024**2:.2f} MiB | SHA-256: {item['sha256']}" if item["downloaded"] else ""
+        print(f"{'[downloaded]' if item['downloaded'] else '[not downloaded]'} {item['name']}: {item['id']}{details}")
+    size=value["unique_model_bytes"]
+    print(f"Total unique managed model storage: {size/1024**2:.2f} MiB ({size} bytes)")
 
 
 def remove_model(identifier):
@@ -777,7 +797,7 @@ def check_history():
         die("Benchmark history invalid or too large (10 MiB); archive it first.")
 
 
-def test_model(prompt_n,gen_n,compare=True):
+def test_model(prompt_n,gen_n):
     cfg=settings()
     if not loaded() or not api_health(cfg): die("Service not ready. Run --start.")
     if prompt_n+gen_n+16>cfg["context"]: die("Test input + output would exceed context.")
@@ -895,52 +915,75 @@ def out(value,args):
 
 
 def parser():
-    p=argparse.ArgumentParser(prog="llama-service",description="Manage local llama.cpp on Apple Silicon.")
-    g=p.add_mutually_exclusive_group(required=True)
-    for name,help_ in {"install":"Install package, model and LaunchAgent","set-model":"Select or switch model",
-         "download-model":"Download without switching","remove-model":"Remove inactive model with confirmation"}.items():
-        g.add_argument("--"+name,nargs="?",const="",metavar="OWNER/REPO:QUANT",help=help_)
-    for name,help_ in {
-        "uninstall":"Remove managed files with confirmation","check":"Check Homebrew's available llama.cpp version",
-        "update":"Upgrade only llama.cpp","test":"Measure real server throughput and RSS",
-        "status":"Current model, context, version, service and API health","list-model":"List presets and installed models",
-        "start":"Start server now; leave login startup unchanged","stop":"Stop server now; leave login startup unchanged","restart":"Restart server now; leave login startup unchanged",
-        "logs":"Show recent logs","doctor":"Check platform, package, model and service","config":"Print configuration",
-        "rollback":"Restore previous validated settings and available binary","enable":"Enable login startup without starting server",
-        "disable":"Disable login startup without stopping server","version":"Show manager and server versions","disk-usage":"Show managed model sizes",
-        "migrate":"Adopt compatible legacy service after confirmation","self-update":"Verify and update only installed manager from official repository",
-        "get-params":"Show editable parameters","reset-params":"Reset inference tunables; keep model, alias and port"
-    }.items():
-        aliases=["--"+name]+(["--list-models"] if name=="list-model" else [])
-        g.add_argument(*aliases,action="store_true",help=help_)
-    g.add_argument("--set-context",type=int,metavar="TOKENS")
-    g.add_argument("--set-params",nargs="+",metavar="KEY=VALUE")
-    g.add_argument("--set-profile",choices=PROFILES)
-    g.add_argument("--idle-timeout",type=int,metavar="SECONDS")
-    g.add_argument("--export-config",type=Path,metavar="FILE")
-    g.add_argument("--import-config",type=Path,metavar="FILE")
-    p.add_argument("--compare",action="store_true",help="Compatibility alias: --test now automatically compares matching actual benchmarks.")
-    p.add_argument("--prompt",type=int,default=1024,help="Benchmark input tokens (default: 1024).")
-    p.add_argument("--generate",type=int,default=64,help="Benchmark output tokens (default: 64).")
-    p.add_argument("--json",action="store_true",help="Print structured output (status, test, list, check, config, disk-usage).")
-    p.add_argument("--dry-run",action="store_true",help="Show requested mutation without writing, downloading or restarting.")
+    p=argparse.ArgumentParser(prog="llama-service",description="Manage local llama.cpp on Apple Silicon.",
+                              usage="%(prog)s COMMAND [OPTIONS]",allow_abbrev=False,add_help=False)
+    commands=[]
+    def command(group,flag,help_,**kwargs):
+        commands.append(flag[2:].replace("-","_"))
+        group.add_argument(flag,help=help_,**(kwargs or {"action":"store_true"}))
+
+    installation=p.add_argument_group("Installation")
+    command(installation,"--install","Install or refresh the manager",nargs="?",const="",metavar="OWNER/REPO:QUANT")
+    command(installation,"--uninstall","Remove managed files with confirmation")
+    command(installation,"--migrate","Adopt a compatible legacy LaunchAgent")
+
+    service=p.add_argument_group("Service")
+    command(service,"--start","Start server now; keep login startup unchanged")
+    command(service,"--stop","Stop server now; keep login startup unchanged")
+    command(service,"--restart","Restart server now; keep login startup unchanged")
+    command(service,"--enable","Enable login startup without starting server")
+    command(service,"--disable","Disable login startup without stopping server")
+    command(service,"--status","Show model, runtime, startup and API status")
+
+    models=p.add_argument_group("Models")
+    command(models,"--list-model","List models, cache status and unique storage")
+    command(models,"--set-model","Select or switch model",nargs="?",const="",metavar="OWNER/REPO:QUANT")
+    command(models,"--download-model","Download without switching",nargs="?",const="",metavar="OWNER/REPO:QUANT")
+    command(models,"--remove-model","Confirm removal of inactive managed model",nargs="?",const="",metavar="OWNER/REPO:QUANT")
+
+    config=p.add_argument_group("Parameters / configuration")
+    command(config,"--config","Show full configuration")
+    command(config,"--get-params","Show editable parameters")
+    command(config,"--set-params","Set validated parameters, e.g. context=4096 idle_seconds=300",
+            nargs="+",metavar="KEY=VALUE")
+    command(config,"--reset-params","Reset inference tunables; keep model, alias and port")
+    command(config,"--set-profile","Apply inference profile",choices=PROFILES)
+    command(config,"--export-config","Export settings",type=Path,metavar="FILE")
+    command(config,"--import-config","Import validated settings",type=Path,metavar="FILE")
+
+    maintenance=p.add_argument_group("Maintenance / diagnostics")
+    command(maintenance,"--check","Check available llama.cpp update")
+    command(maintenance,"--update","Upgrade only llama.cpp")
+    command(maintenance,"--self-update","Verify and update only installed manager")
+    command(maintenance,"--rollback","Restore previous validated settings and available binary")
+    command(maintenance,"--test","Benchmark inference and automatically compare matching history")
+    command(maintenance,"--doctor","Check platform, package, model and service")
+    command(maintenance,"--logs","Show recent logs")
+    command(maintenance,"--version","Show manager and server versions")
+
+    options=p.add_argument_group("Options")
+    options.add_argument("--help",action="help",help="Show this help")
+    options.add_argument("--prompt",type=int,default=1024,help="Benchmark input tokens (default: 1024)")
+    options.add_argument("--generate",type=int,default=64,help="Benchmark output tokens (default: 64)")
+    options.add_argument("--json",action="store_true",help="Print structured output where supported")
+    options.add_argument("--dry-run",action="store_true",help="Preview without writing, downloading or restarting")
+    p.set_defaults(_commands=commands)
     return p
 
 
 def main(argv=None):
     raw=list(sys.argv[1:] if argv is None else argv)
-    aliases={"install":"--install","model":"--set-model","models":"--list-model","start":"--start","stop":"--stop",
-             "enable":"--enable","disable":"--disable","restart":"--restart","status":"--status","logs":"--logs","update":"--update","uninstall":"--uninstall","help":"--help"}
-    if raw and raw[0] in aliases: raw[0]=aliases[raw[0]]
     if not raw: raw=["--help"]
-    a=parser().parse_args(raw)
+    cli=parser()
+    a=cli.parse_args(raw)
+    selected=[name for name in a._commands if getattr(a,name) is not None and getattr(a,name) is not False]
+    if len(selected)!=1: cli.error("Choose exactly one command.")
     if a.version:
         print("llama-service "+VERSION)
         try: print(brew_version())
         except Error: print("llama.cpp not installed or not accessible.")
         return 0
     if not a.dry_run: guard()
-    if a.compare and not a.test: die("--compare requires --test.")
     if not 1<=a.prompt<=32768 or not 1<=a.generate<=4096: die("Invalid benchmark token counts.")
     if a.dry_run:
         changes={
@@ -959,18 +1002,14 @@ def main(argv=None):
             "--reset-params":"Restore default inference tunables and retain model, alias and port.",
             "--self-update":"Resolve and validate GitHub source, confirm and replace only installed manager.",
         }
-        op=raw[0] if raw else ""
+        op="--"+selected[0].replace("_","-")
         out({"dry_run":True,"command":raw,"plan":changes.get(op,"Read/change the requested managed settings or service state; validate first."),"note":"No files, downloads or services changed."},a)
         return 0
     if a.status: out(result_status(),a); return 0
     if a.config: out(settings(),a); return 0
     if a.get_params:
         cfg=settings(); out({k:cfg[k] for k in sorted(PARAMETERS)},a); return 0
-    if a.list_model: out(model_listing(),a); return 0
-    if a.disk_usage:
-        index=installed_index()
-        sizes=[{"model":k,"bytes":v["size"],"sha256":v["sha256"]} for k,v in index.items()]
-        out({"models":sizes,"unique_model_bytes":sum({x["sha256"]:x["bytes"] for x in sizes}.values())},a); return 0
+    if a.list_model: print_model_listing(model_listing(),a); return 0
     if a.logs:
         for p in (LOGS/"server.log",LOGS/"error.log"):
             if p.is_file():
@@ -1022,13 +1061,11 @@ def main(argv=None):
         elif a.export_config:
             if a.export_config.exists(): die("Destination exists; choose a new filename.")
             atomic_json(a.export_config,settings()); message("Exported.")
-        elif a.set_context is not None or a.set_params or a.reset_params or a.set_profile or a.idle_timeout is not None:
+        elif a.set_params or a.reset_params or a.set_profile:
             cfg=settings()
             if a.reset_params:
                 cfg.update({k:DEFAULT[k] for k in PARAMETERS if k!="port"})
-            if a.set_context is not None: cfg["context"]=a.set_context
             if a.set_profile: cfg.update(PROFILES[a.set_profile])
-            if a.idle_timeout is not None: cfg["idle_seconds"]=a.idle_timeout
             for pair in a.set_params or []:
                 k,sep,v=pair.partition("=")
                 if not sep or k not in PARAMETERS: die("Unknown/invalid parameter: "+k)
