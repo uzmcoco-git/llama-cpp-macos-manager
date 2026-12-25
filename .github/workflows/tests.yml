@@ -2,6 +2,8 @@ name: Tests
 on:
   push:
   pull_request:
+permissions:
+  contents: read
 jobs:
   unit:
     strategy:
@@ -9,7 +11,9 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
       - name: Run isolated manager tests
         run: python3 -m unittest discover -s tests -v
       - name: Check CLI help
