@@ -1,6 +1,12 @@
 # llama.cpp macOS Servis Yöneticisi
 
-[🇬🇧 English](README.md) · **0.1.0 · ön sürüm**
+[English](README.md) | **Türkçe** · **v0.1.0 · ön sürüm · donanım testi bekliyor**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE) [![Tests](https://github.com/UZMCO/llama-cpp-macos-service/actions/workflows/tests.yml/badge.svg)](https://github.com/UZMCO/llama-cpp-macos-service/actions/workflows/tests.yml) [![Release](https://img.shields.io/github/v/release/UZMCO/llama-cpp-macos-service?include_prereleases)](https://github.com/UZMCO/llama-cpp-macos-service/releases)
+
+[Değişiklikler](CHANGELOG.md) · [Katkı](CONTRIBUTING.md) · [Güvenlik](SECURITY.md) · [Test sonuçları](TEST_RESULTS.md)
+
+## Genel bakış
 
 Apple Silicon Mac'lerde yerel GGUF modellerini yönetmek için kullanıcı seviyesinde bir komut satırı aracı. Hedef başlangıç donanımı M1 MacBook Air 8 GB. Homebrew ve macOS launchd kullanır; CUDA, Ollama, OpenClaw veya sudo gerekmez. OpenAI uyumlu API yalnızca yerel bağlantıyı dinler.
 
@@ -13,7 +19,7 @@ Apple Silicon Mac'lerde yerel GGUF modellerini yönetmek için kullanıcı seviy
 - İlk model ve paket indirmeleri için internet, yeterli disk alanı.
 - 8 GB bellek için 4K bağlam ve küçük 4-bit modelle başlamak önerilir.
 
-## Kurulum
+## Hızlı başlangıç
 
 Projeyi çıkar, terminalden proje klasörüne gir:
 
@@ -67,7 +73,15 @@ Kalıcı PATH için export satırını `~/.zshrc` dosyana ekleyebilirsin. Ya da 
 
 Eski `llama-service model`, `start`, `stop`, `update` gibi komutlar da desteklenir.
 
-## Model ve performans yönetimi
+## Yapılandırma
+
+- Yönetim komutu: `~/.local/bin/llama-service`
+- Servis: `~/Library/LaunchAgents/local.llama-server.plist`
+- Ayarlar, model dosyaları, kayıtlar ve benchmark geçmişi: `~/Library/Application Support/llama-service/`
+
+Değişiklikten önce yapılandırma doğrulanır, meşgul servis korunur, indirilen modeller SHA-256 ile kontrol edilir. Hata durumunda önceki yapılandırma geri yüklenir ve önceki servis tekrar başlatılmaya çalışılır. Homebrew eski paket ve bağımlılıklarını kaldırdıysa ikili dosya geri dönüşü garanti edilemez.
+
+## Performans
 
 Öneriler: Phi-4 Mini 3.8B, MiniCPM5 2B, Qwen3.5 2B, Granite 4.2 3B ve Qwen2.5-Coder 1.5B (Q4_K_M). Özel bir modeli `OWNER/REPO:QUANT` ile seçebilirsin. Sadece herkese açık, tek dosyalı ve depo kökünde yer alan GGUF modelleri desteklenir. Bölünmüş, belirsiz veya erişim izni gerektiren modeller bu sürümde desteklenmez.
 
@@ -85,21 +99,25 @@ Test, önbelleksiz gerçek sunucu üretimi kullanır. Varsayılan giriş 1024, �
 
 Uyku süresi dolduğunda llama.cpp'nin yerleşik uyku özelliği modeli ve KV cache'i boşaltır; yeni istek geldiğinde tekrar yükler. Özellik desteklenmiyorsa script ayarı uygulamaz. 8 GB Mac'te 2K/4K/8K profilleri başlangıç ayarıdır; performans değerleri gerçek testle belirlenecek.
 
-## VS Code bağlantısı
+## Yerel API ve istemciler
 
 OpenAI uyumlu adres: `http://127.0.0.1:8080/v1`.
 
 Yeni kurulumda model takma adı `local-model`, eski servisten geçişte eski takma ad korunur. `--status` ile kontrol et. Continue bağlam uzunluğu sunucu ile aynı olmalı. Yerel API kimlik doğrulamasızdır, başka yerel programlar erişebilir; ağa veya internete açma.
 
-## Dosya yerleşimi ve güvenlik
+## Sorun giderme
 
-- Yönetim komutu: `~/.local/bin/llama-service`
-- Servis: `~/Library/LaunchAgents/local.llama-server.plist`
-- Ayarlar, model dosyaları, kayıtlar ve benchmark geçmişi: `~/Library/Application Support/llama-service/`
+`llama-service --doctor`, `llama-service --status` ve `llama-service --logs` komutlarıyla kontrol et. Başarısız yapılandırma değişikliğinde `--rollback` kullan. Meşgul servisi değiştirme.
 
-Değişiklikten önce yapılandırma doğrulanır, meşgul servis korunur, indirilen modeller SHA-256 ile kontrol edilir. Hata durumunda önceki yapılandırma geri yüklenir ve önceki servis tekrar başlatılmaya çalışılır. Homebrew eski paket ve bağımlılıklarını kaldırdıysa ikili dosya geri dönüşü garanti edilemez.
+## Kaldırma
 
-## Test
+```sh
+llama-service --uninstall
+```
+
+Silinecek yolları inceleyip onayla. Yönetilen model, ayar, log, servis ve komut silinir; paylaşılan önbellek ve Homebrew korunur. Önizleme için `--uninstall --dry-run` kullan.
+
+## Testler
 
 ```sh
 python3 -m unittest discover -s tests -v
@@ -107,8 +125,13 @@ python3 ./llama-service --help
 python3 ./llama-service --install --dry-run --json
 ```
 
-Gerçek Mac kontrol listesi için [TESTING.md](TESTING.md). Bu paket GitHub'da henüz yayımlanmamıştır.
+Gerçek Mac kontrol listesi için [TESTING.md](TESTING.md). v0.1.0 ön sürümü GitHub’da yayımlandı. [TEST_RESULTS.md](TEST_RESULTS.md) dosyasına bak.
+
+## İlgili projeler ve kaynaklar
+
+- [llama.cpp](https://github.com/ggml-org/llama.cpp)
+- [Fedora NVIDIA MX150 sürümü](https://github.com/UZMCO/llama-cpp-cuda-mx150)
 
 ## Lisans
 
-Yönetim kodu MIT lisansı altındadır. llama.cpp ve model ağırlıkları kendi lisanslarına tabidir.
+Yönetim kodu [MIT Lisansı](LICENSE) altındadır. llama.cpp ve modeller kendi lisanslarına tabidir.

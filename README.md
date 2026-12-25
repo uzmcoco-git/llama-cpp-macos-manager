@@ -1,6 +1,12 @@
 # llama.cpp macOS Service Manager
 
-[🇹🇷 Türkçe](README.tr.md) · **0.1.0 · pre-release**
+**English** | [Türkçe](README.tr.md) · **v0.1.0 · pre-release · hardware testing pending**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE) [![Tests](https://github.com/UZMCO/llama-cpp-macos-service/actions/workflows/tests.yml/badge.svg)](https://github.com/UZMCO/llama-cpp-macos-service/actions/workflows/tests.yml) [![Release](https://img.shields.io/github/v/release/UZMCO/llama-cpp-macos-service?include_prereleases)](https://github.com/UZMCO/llama-cpp-macos-service/releases)
+
+[Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Test results](TEST_RESULTS.md)
+
+## Overview
 
 A user-level manager for local GGUF models on Apple Silicon Macs, initially tuned for an M1 MacBook Air with 8 GB unified memory. No CUDA, Ollama, OpenClaw, or root privileges required. It uses Homebrew's llama.cpp and a macOS LaunchAgent. The OpenAI-compatible API listens only on loopback.
 
@@ -67,7 +73,7 @@ Add the export line to `~/.zshrc` if desired, or use `~/.local/bin/llama-service
 
 Legacy commands such as `llama-service model`, `start`, `stop`, and `update` are also accepted.
 
-## Model selection
+## Configuration
 
 The default is Phi-4 Mini Instruct Q4_K_M. Presets also include MiniCPM5 2B, Qwen3.5 2B, Granite 4.2 3B, and Qwen2.5-Coder 1.5B. Select any public, single-file, root-level GGUF using `OWNER/REPO:QUANT`.
 
@@ -80,7 +86,14 @@ llama-service --set-model openbmb/MiniCPM5-2B-GGUF:Q4_K_M
 
 The API alias stays `local-model` on new installations; migration keeps the old alias. Models are downloaded by exact quantization suffix from a pinned commit, checksummed before use, and kept in a project-specific directory. Private/gated, sharded and ambiguous GGUF files are not supported in this release. Some published models require substantial memory for weights plus KV cache; not all models will fit every Mac.
 
-## Performance and profiles
+- Command: `~/.local/bin/llama-service`
+- Agent: `~/Library/LaunchAgents/local.llama-server.plist`
+- Config, previous config, model index, verified GGUF weights, history and logs: `~/Library/Application Support/llama-service/`
+- Homebrew package lives in its usual prefix and is not deleted by this manager.
+
+Service configuration is generated from validated data; no arbitrary shell strings or imported commands are executed. The manager checks whether the server is idle before replacing a running configuration, uses a lock to prevent overlapping manager operations, and checks the new server. A failed reconfiguration restores the preceding service files and attempts to restart the previous loaded state. Homebrew upgrades are best-effort recoverable while the retained old binary and dependencies still exist. Power loss or manually removed Homebrew dependencies may require recovery. Use `--logs` and `--doctor` if the server is not ready.
+
+## Performance
 
 ```sh
 llama-service --set-profile balanced
@@ -95,7 +108,7 @@ Benchmarks use a synthetic tokenized input (1,024 input / 64 output by default),
 
 Idle sleep is provided by llama.cpp's [native sleep-on-idle option](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md#sleeping-on-idle). A new inference request automatically reloads the model. The manager checks support before applying the flag. The 2K/4K/8K profiles are starting points, not verified optimal settings.
 
-## VS Code / Continue
+## Local API and clients
 
 Set an OpenAI-compatible local provider:
 
@@ -118,14 +131,17 @@ models:
 
 Match the alias, port and context to `--status`. Do not expose the unauthenticated loopback server to your LAN or the internet. Other local programs can access it; local-only does not mean authenticated.
 
-## Local layout and security
+## Troubleshooting
 
-- Command: `~/.local/bin/llama-service`
-- Agent: `~/Library/LaunchAgents/local.llama-server.plist`
-- Config, previous config, model index, verified GGUF weights, history and logs: `~/Library/Application Support/llama-service/`
-- Homebrew package lives in its usual prefix and is not deleted by this manager.
+Run `llama-service --doctor`, `llama-service --status`, and `llama-service --logs`. Use `--rollback` if a configuration change failed. Do not replace a busy service.
 
-Service configuration is generated from validated data; no arbitrary shell strings or imported commands are executed. The manager checks whether the server is idle before replacing a running configuration, uses a lock to prevent overlapping manager operations, and checks the new server. A failed reconfiguration restores the preceding service files and attempts to restart the previous loaded state. Homebrew upgrades are best-effort recoverable while the retained old binary and dependencies still exist. Power loss or manually removed Homebrew dependencies may require recovery. Use `--logs` and `--doctor` if the server is not ready.
+## Uninstall
+
+```sh
+llama-service --uninstall
+```
+
+Review the displayed paths and confirm removal. Managed models, settings, logs, service and command are removed; shared caches and Homebrew are preserved. Use `--uninstall --dry-run` to preview.
 
 ## Tests
 
@@ -135,8 +151,15 @@ python3 ./llama-service --help
 python3 ./llama-service --install --dry-run --json
 ```
 
-See [TESTING.md](TESTING.md) for an actual Mac test checklist before release. No GitHub repo is published by this package. Self-update requires a verified release channel and is intentionally disabled in this draft.
+See [TESTING.md](TESTING.md) for an actual Mac test checklist before release. The public v0.1.0 pre-release is available. Self-update is intentionally disabled pending a trusted integrity mechanism.
+
+See [TEST_RESULTS.md](TEST_RESULTS.md) for the automated and hardware validation status.
+
+## Related projects and upstream
+
+- [llama.cpp](https://github.com/ggml-org/llama.cpp)
+- [Fedora NVIDIA MX150 version](https://github.com/UZMCO/llama-cpp-cuda-mx150)
 
 ## License
 
-MIT for the management code. Models and llama.cpp remain governed by their own respective licenses.
+Management code: [MIT License](LICENSE). llama.cpp and model weights retain their own licenses.
